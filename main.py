@@ -1,9 +1,7 @@
-import os, re, logging
+import os, re, logging, requests
 from datetime import datetime, date
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
-from PIL import Image
-import pytesseract
 
 TOKEN = os.environ.get("BOT_TOKEN", "ضع_التوكن_هنا")
 ADMIN_ID = 2127744940
@@ -22,17 +20,24 @@ logging.basicConfig(level=logging.INFO)
 user_data = {}
 orders = {}
 
-# ===== OCR =====
+# ===== OCR عن طريق النت - بدون Tesseract =====
 def read_bankak_receipt(image_path):
     try:
-        img = Image.open(image_path)
-        # تحسين الصورة للقراءة
-        img = img.convert("L")
-        text = pytesseract.image_to_string(img, lang="ara+eng")
+        with open(image_path, 'rb') as f:
+            r = requests.post(
+                "https://api.ocr.space/parse/image",
+                files={"file": f},
+                data={"apikey": "helloworld", "language": "ara", "isOverlayRequired": False, "scale": True, "OCREngine": 2},
+                timeout=30
+            )
+        data = r.json()
+        text = ""
+        if data.get("ParsedResults"):
+            text = data["ParsedResults"][0].get("ParsedText", "")
     except Exception as e:
-        return {"error": f"ما قدرت اقرا الصورة: {e}", "raw": ""}
+        return {"error": str(e), "raw": "", "amount": 0, "date_str": "", "trx_id": "غير واضح"}
 
-    # استخراج المبلغ - بفتش عن ارقام جنب جنيه / SDG / المبلغ
+    # استخراج المبلغ
     amounts = re.findall(r'(\d[\d,]*\.?\d*)', text)
     amounts_clean = []
     for a in amounts:
@@ -40,26 +45,19 @@ def read_bankak_receipt(image_path):
             v = float(a.replace(",", ""))
             if 100 <= v <= 1000000:
                 amounts_clean.append(v)
-        except: pass
-
-    # اكبر مبلغ هو غالبا مبلغ التحويل
+        except:
+            pass
     amount = max(amounts_clean) if amounts_clean else 0
 
     # استخراج التاريخ
-    date_match = re.search(r'(\d{4}[-/]\d{1,2}[-/]\d{1,2})|(\d{1,2}[-/]\d{1,2}[-/]\d{4})|(\d{1,2}\s+\w+\s+\d{4})', text)
+    date_match = re.search(r'(\d{4}[-/]\d{1,2}[-/]\d{1,2})|(\d{1,2}[-/]\d{1,2}[-/]\d{4})', text)
     date_str = date_match.group(0) if date_match else ""
 
     # استخراج رقم العملية
     trx_match = re.search(r'(\d{8,})', text)
     trx_id = trx_match.group(0) if trx_match else "غير واضح"
 
-    return {
-        "amount": amount,
-        "date_str": date_str,
-        "trx_id": trx_id,
-        "raw": text,
-        "sender_name_in_receipt": text[:500]
-    }
+    return {"amount": amount, "date_str": date_str, "trx_id": trx_id, "raw": text}
 
 def check_receipt(ocr_result, expected_price):
     today = date.today()
@@ -86,15 +84,12 @@ def check_receipt(ocr_result, expected_price):
         result["status"] = "under"
         result["msg"] = f"❌ المبلغ ناقص: {abs(diff):,.0f} جنيه\nالمطلوب: {expected_price:,.0f} | الحولتو: {amount:,.0f}\nكمل باقي المبلغ ورسل اشعار جديد"
 
-    # فحص التاريخ - لو لقى تاريخ قديم
     date_str = ocr_result.get("date_str", "")
     if date_str:
-        # لو التاريخ ما فيهو تاريخ اليوم، نحذر
         today_str1 = today.strftime("%Y-%m-%d")
         today_str2 = today.strftime("%d/%m/%Y")
         today_str3 = today.strftime("%d-%m-%Y")
         if today_str1 not in date_str and today_str2 not in date_str and today_str3 not in date_str:
-            # ما بنرفض طوالي، بننبه الادمن
             result["date_warning"] = f"⚠️ تاريخ الاشعار: {date_str} - ما مطابق ليوم اليوم {today_str1}، راجعو يا ادمن"
         else:
             result["date_warning"] = f"✅ التاريخ مطابق ليوم اليوم: {date_str}"
@@ -132,10 +127,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not order:
             await query.message.reply_text("الطلب ما موجود")
             return
-        # ابلغ الزبون
         try:
             await context.bot.send_message(chat_id=order["user_id"], text=f"✅ تم تأكيد دفعك يا {order['name']}!\n\nخدمتك: {order['service']}\nالمبلغ: {order['amount']:,.0f} جنيه\n\nح نبدا في شغلك هسي وح نرسلو ليك هنا، شكرا ليك في خِدمة ✨")
-        except: pass
+        except:
+            pass
         await query.message.reply_text(f"✅ تم تأكيد الطلب {order_id} والزبون اتبلغ")
         return
 
@@ -147,7 +142,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         try:
             await context.bot.send_message(chat_id=order["user_id"], text=f"❌ للاسف اشعارك ما اتأكد يا {order['name']}.\n\nراجع الاشعار ورسلو تاني، أو تواصل مع الادمن: 0900623733")
-        except: pass
+        except:
+            pass
         await query.message.reply_text(f"❌ تم رفض الطلب {order_id}")
         return
 
@@ -191,11 +187,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     path = f"/tmp/receipt_{uid}.jpg"
     await file.download_to_drive(path)
 
-    # قراءة الاشعار
     ocr = read_bankak_receipt(path)
     check = check_receipt(ocr, expected)
 
-    # حفظ الطلب
     order_id = f"{uid}_{datetime.now().strftime('%H%M%S')}"
     orders[order_id] = {
         "user_id": uid,
@@ -210,7 +204,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "ocr_raw": ocr.get("raw", "")[:1000]
     }
 
-    # رسالة للزبون
     msg_user = f"{check['msg']}\n\n"
     if "date_warning" in check:
         msg_user += f"{check['date_warning']}\n\n"
@@ -224,12 +217,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if check["status"] == "not_read":
         msg_user += "\nرسل صورة أوضح، يكون فيها المبلغ ظاهر"
         await update.message.reply_text(msg_user)
-        # برضو نرسل للادمن يراجع يدوي
     else:
         msg_user += "\n⏳ اشعارك وصل للادمن للتأكيد النهائي، ح نبلغك أول ما يتأكد ✅"
         await update.message.reply_text(msg_user)
 
-    # رسالة للادمن مع زرين
     keyboard = [
         [InlineKeyboardButton("✅ تأكيد الدفع", callback_data=f"approve_{order_id}")],
         [InlineKeyboardButton("❌ رفض", callback_data=f"reject_{order_id}")],
@@ -258,7 +249,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg + f"\nخطأ في ارسال الصورة: {e}", reply_markup=InlineKeyboardMarkup(keyboard))
 
-    # اعادة تعيين
     user_data[uid] = {"step": "done"}
 
 def main():
