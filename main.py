@@ -5,7 +5,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKe
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
 TOKEN = os.getenv("TOKEN")
-ADMIN_ID = 123456789
+ADMIN_ID = 2127744940
 BANK_ACCOUNT = "9879847"
 BANK_NAME = "عبدالله ادم محمد سليمان"
 WHATSAPP = "+249900623733"
