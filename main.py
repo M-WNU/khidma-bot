@@ -1,4 +1,4 @@
-import os, re, logging, requests
+import os, re, logging, requests, difflib
 from datetime import datetime, date
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
@@ -21,10 +21,24 @@ user_data = {}
 orders = {}
 
 def normalize_arabic(text):
-    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
-    text = text.replace("ة", "ه").replace("ى", "ي")
-    text = text.replace("عبد الله", "عبدالله")
+    if not text:
+        return ""
+    # امسح التشكيل والرموز المخفية
+    text = re.sub(r'[\u064B-\u0652\u0670\u200c\u200d\ufeff\u00a0]', '', text)
+    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ٱ", "ا")
+    text = text.replace("ة", "ه").replace("ى", "ي").replace("ؤ", "و").replace("ئ", "ي")
+    text = text.replace("ـ", "").replace("عبد الله", "عبدالله").replace("عبداللة", "عبدالله")
+    # امسح اي حاجة ما حرف عربي او رقم وخلي مسافة واحدة بس
+    text = re.sub(r'[^\u0621-\u064A0-9 ]', ' ', text)
+    text = re.sub(r'\s+', ' ', text).strip()
     return text
+
+def fuzzy_match(word, text, threshold=0.8):
+    # قارن كلمة بكلمة، لو التشابه فوق 80% اقبلها
+    for w in text.split():
+        if difflib.SequenceMatcher(None, word, w).ratio() >= threshold:
+            return True
+    return False
 
 def read_bankak_receipt(image_path):
     try:
@@ -42,16 +56,26 @@ def read_bankak_receipt(image_path):
     except Exception as e:
         return {"error": str(e), "raw": "", "amount": 0, "date_str": "", "trx_id": "غير واضح"}
 
-    amounts = re.findall(r'(\d[\d,]*\.?\d*)', text)
-    amounts_clean = []
-    for a in amounts:
+    # المبلغ: فتش جمب كلمة المبلغ / Amount اولاً، عشان ما يلقط رقم التلفون او رقم العملية
+    amount = 0
+    m = re.search(r'(?:المبلغ|Amount|SDG|جنيه)[^\d]{0,20}(\d[\d,]*\.?\d*)', text, re.IGNORECASE)
+    if m:
         try:
-            v = float(a.replace(",", ""))
-            if 100 <= v <= 1000000:
-                amounts_clean.append(v)
+            amount = float(m.group(1).replace(",", ""))
         except:
             pass
-    amount = max(amounts_clean) if amounts_clean else 0
+    if amount == 0:
+        amounts = re.findall(r'(\d[\d,]*\.?\d*)', text)
+        candidates = []
+        for a in amounts:
+            try:
+                v = float(a.replace(",", ""))
+                # استبعد رقم التلفون ورقم العملية الكبير
+                if 100 <= v <= 1000000 and v != 900623733:
+                    candidates.append(v)
+            except:
+                pass
+        amount = max(candidates) if candidates else 0
 
     date_match = re.search(r'(\d{4}[-/]\d{1,2}[-/]\d{1,2})|(\d{1,2}[-/]\d{1,2}[-/]\d{4})|(\d{2}-[A-Za-z]{3}-\d{4})', text)
     date_str = date_match.group(0) if date_match else ""
@@ -66,28 +90,44 @@ def check_receipt_strict(ocr, expected_price):
     amount = ocr.get("amount", 0)
     today = date.today()
 
-    has_abdullah = "عبدالله" in norm
-    has_adam = "ادم" in norm
-    has_mohamed = "محمد" in norm
-    has_suleiman = "سليمان" in norm
-    name_ok = has_abdullah and has_adam and has_mohamed and has_suleiman
+    # فحص الاسم مرن: كل جزء لازم يتلقي بنسبة تشابه 80% وفوق
+    parts = ["عبدالله", "ادم", "محمد", "سليمان"]
+    found = []
+    for p in parts:
+        if p in norm or fuzzy_match(p, norm):
+            found.append(p)
+    name_ok = len(found) >= 3  # اقبل لو 3 من 4 اجزاء موجودة، عشان خطأ OCR واحد ما يرفض الاشعار
+    missing = [p for p in parts if p not in found]
 
     diff = amount - expected_price
 
-    today_str1 = today.strftime("%Y-%m-%d")
-    today_str2 = today.strftime("%d/%m/%Y")
-    today_str3 = today.strftime("%d-%b-%Y")
+    # فحص التاريخ: لازم يكون بتاع اليوم بالضبط
+    date_ok = False
     date_msg = ""
-    if ocr.get("date_str"):
-        ds = ocr["date_str"]
-        if today_str1 not in ds and today_str2 not in ds and today_str3 not in ds:
-            date_msg = f"⚠️ تاريخ الاشعار: {ds} - تأكد انو حق اليوم"
-        else:
-            date_msg = f"✅ التاريخ: {ds}"
+    ds = ocr.get("date_str", "")
+    if ds:
+        try:
+            parsed = None
+            for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%b-%Y", "%d-%m-%Y", "%Y/%m/%d"):
+                try:
+                    parsed = datetime.strptime(ds, fmt).date()
+                    break
+                except:
+                    continue
+            if parsed:
+                if parsed == today:
+                    date_ok = True
+                    date_msg = f"✅ التاريخ: {ds}"
+                else:
+                    date_msg = f"❌ تاريخ الاشعار: {ds} - لازم يكون بتاع اليوم {today.strftime('%d-%b-%Y')}"
+            else:
+                date_msg = f"⚠️ ما قدرت اقرا التاريخ: {ds}"
+        except:
+            date_msg = f"⚠️ ما قدرت اقرا التاريخ: {ds}"
     else:
         date_msg = "⚠️ ما قدرت اقرا التاريخ"
 
-    return {"name_ok": name_ok, "amount": amount, "expected": expected_price, "diff": diff, "date_msg": date_msg, "date_str": ocr.get("date_str", "")}
+    return {"name_ok": name_ok, "missing": missing, "found": found, "amount": amount, "expected": expected_price, "diff": diff, "date_msg": date_msg, "date_str": ds, "date_ok": date_ok, "raw_norm": norm}
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
@@ -179,13 +219,22 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"❌ الاشعار ده مرفوض!\n\n"
             f"السبب: الاسم في الاشعار ما مطابق\n"
-            f"المطلوب: {BANKAK_NAME}\n\n"
+            f"المطلوب: {BANKAK_NAME}\n"
+            f"اللي اتقرا: {', '.join(chk['found']) if chk['found'] else 'ما اتقرا'} | الناقص: {', '.join(chk['missing'])}\n\n"
             f"لازم تحول لـ {BANKAK_NAME} فقط، ورسل اشعار جديد"
         )
         try:
-            await context.bot.send_message(chat_id=ADMIN_ID, text=f"⚠️ محاولة اشعار باسم غلط!\n👤 الزبون: {data['name']} - {data['phone']}\n🛠 الخدمة: {service}\n💰 المبلغ المقروء: {chk['amount']:,.0f} | المطلوب: {expected:,}\n📄 النص: {ocr.get('raw','')[:400]}")
+            await context.bot.send_message(chat_id=ADMIN_ID, text=f"⚠️ محاولة اشعار باسم غلط!\n👤 الزبون: {data['name']} - {data['phone']}\n🛠 الخدمة: {service}\n💰 المبلغ المقروء: {chk['amount']:,.0f} | المطلوب: {expected:,}\n📄 النص: {ocr.get('raw','')[:400]}\n📄 النص المنظف: {chk.get('raw_norm','')[:400]}")
         except:
             pass
+        return
+
+    if not chk["date_ok"]:
+        await update.message.reply_text(
+            f"❌ الاشعار ده قديم / ما حق اليوم!\n\n"
+            f"{chk['date_msg']}\n\n"
+            f"رسل اشعار تحويل جديد بتاع اليوم"
+        )
         return
 
     if chk["amount"] == 0:
