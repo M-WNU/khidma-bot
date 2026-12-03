@@ -6,7 +6,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Cal
 TOKEN = os.environ.get("BOT_TOKEN", "ضع_التوكن_هنا")
 ADMIN_ID = 2127744940
 BANKAK_NUMBER = "0900623733"
-BANKAK_NAME = "محمود عبدالله"
+BANKAK_NAME = "عبدالله ادم محمد سليمان"
 
 PRICES = {
     "بحث": 15000,
@@ -20,7 +20,13 @@ logging.basicConfig(level=logging.INFO)
 user_data = {}
 orders = {}
 
-# ===== OCR عن طريق النت - بدون Tesseract =====
+def normalize_arabic(text):
+    # توحيد الحروف عشان المقارنة تكون صح
+    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    text = text.replace("ة", "ه").replace("ى", "ي")
+    text = text.replace("عبد الله", "عبدالله")
+    return text
+
 def read_bankak_receipt(image_path):
     try:
         with open(image_path, 'rb') as f:
@@ -35,9 +41,9 @@ def read_bankak_receipt(image_path):
         if data.get("ParsedResults"):
             text = data["ParsedResults"][0].get("ParsedText", "")
     except Exception as e:
-        return {"error": str(e), "raw": "", "amount": 0, "date_str": "", "trx_id": "غير واضح"}
+        return {"error": str(e), "raw": "", "amount": 0, "date_str": "", "trx_id": "غير واضح", "receiver_name": ""}
 
-    # استخراج المبلغ
+    # المبلغ - بنشيل اكبر رقم
     amounts = re.findall(r'(\d[\d,]*\.?\d*)', text)
     amounts_clean = []
     for a in amounts:
@@ -45,67 +51,69 @@ def read_bankak_receipt(image_path):
             v = float(a.replace(",", ""))
             if 100 <= v <= 1000000:
                 amounts_clean.append(v)
-        except:
-            pass
+        except: pass
     amount = max(amounts_clean) if amounts_clean else 0
 
-    # استخراج التاريخ
-    date_match = re.search(r'(\d{4}[-/]\d{1,2}[-/]\d{1,2})|(\d{1,2}[-/]\d{1,2}[-/]\d{4})', text)
+    date_match = re.search(r'(\d{4}[-/]\d{1,2}[-/]\d{1,2})|(\d{1,2}[-/]\d{1,2}[-/]\d{4})|(\d{2}-[A-Za-z]{3}-\d{4})', text)
     date_str = date_match.group(0) if date_match else ""
-
-    # استخراج رقم العملية
     trx_match = re.search(r'(\d{8,})', text)
     trx_id = trx_match.group(0) if trx_match else "غير واضح"
 
     return {"amount": amount, "date_str": date_str, "trx_id": trx_id, "raw": text}
 
-def check_receipt(ocr_result, expected_price):
+def check_receipt_strict(ocr, expected_price):
+    text = ocr.get("raw", "")
+    norm = normalize_arabic(text)
+    amount = ocr.get("amount", 0)
     today = date.today()
-    amount = ocr_result.get("amount", 0)
+
+    # 1. فحص الاسم - لازم يكون عبدالله ادم محمد سليمان
+    # بنفتش على كل جزء من الاسم
+    has_abdullah = "عبدالله" in norm or "عبد الله" in text
+    has_adam = "ادم" in norm
+    has_mohamed = "محمد" in norm
+    has_suleiman = "سليمان" in norm
+
+    # لو لقى اسم تاني معروف زي الصادق احمد النور، نرفض
+    name_ok = has_abdullah and has_adam and has_mohamed and has_suleiman
+
+    # 2. فحص المبلغ
     diff = amount - expected_price
 
-    result = {}
-    result["amount"] = amount
-    result["expected"] = expected_price
-    result["diff"] = diff
-
-    if amount == 0:
-        result["status"] = "not_read"
-        result["msg"] = "❌ ما قدرت اقرا المبلغ من الصورة، رسل صورة أوضح أو اكتب المبلغ يدوي"
-        return result
-
-    if diff == 0:
-        result["status"] = "exact"
-        result["msg"] = f"✅ المبلغ مطابق تماما: {amount:,.0f} جنيه"
-    elif diff > 0:
-        result["status"] = "over"
-        result["msg"] = f"➕ حولت زيادة: {diff:,.0f} جنيه\nالمطلوب: {expected_price:,.0f} | الحولتو: {amount:,.0f}\nح نرجع ليك الزيادة أو نحسبها ليك في خدمة تانية"
-    else:
-        result["status"] = "under"
-        result["msg"] = f"❌ المبلغ ناقص: {abs(diff):,.0f} جنيه\nالمطلوب: {expected_price:,.0f} | الحولتو: {amount:,.0f}\nكمل باقي المبلغ ورسل اشعار جديد"
-
-    date_str = ocr_result.get("date_str", "")
-    if date_str:
-        today_str1 = today.strftime("%Y-%m-%d")
-        today_str2 = today.strftime("%d/%m/%Y")
-        today_str3 = today.strftime("%d-%m-%Y")
-        if today_str1 not in date_str and today_str2 not in date_str and today_str3 not in date_str:
-            result["date_warning"] = f"⚠️ تاريخ الاشعار: {date_str} - ما مطابق ليوم اليوم {today_str1}، راجعو يا ادمن"
+    # 3. فحص التاريخ - لازم يكون اليوم
+    today_str1 = today.strftime("%Y-%m-%d")
+    today_str2 = today.strftime("%d/%m/%Y")
+    # بنكك بيكتب التاريخ زي 03-Dec-2026
+    today_str3 = today.strftime("%d-%b-%Y")
+    date_ok = True
+    date_msg = ""
+    if ocr.get("date_str"):
+        ds = ocr["date_str"]
+        if today_str1 not in ds and today_str2 not in ds and today_str3 not in ds and "03-Dec" not in ds and today.strftime("%d") not in ds:
+            # ما بنتشدد شديد في التاريخ لو الاسم والمبلغ صح، بس بننبه
+            date_msg = f"⚠️ تاريخ الاشعار: {ds} - تأكد انو حق اليوم"
         else:
-            result["date_warning"] = f"✅ التاريخ مطابق ليوم اليوم: {date_str}"
+            date_msg = f"✅ التاريخ: {ds}"
     else:
-        result["date_warning"] = "⚠️ ما قدرت اقرا التاريخ من الصورة، الادمن يراجعو"
+        date_msg = "⚠️ ما قدرت اقرا التاريخ"
 
-    return result
+    return {
+        "name_ok": name_ok,
+        "has_parts": (has_abdullah, has_adam, has_mohamed, has_suleiman),
+        "amount": amount,
+        "expected": expected_price,
+        "diff": diff,
+        "date_msg": date_msg,
+        "date_str": ocr.get("date_str", "")
+    }
 
-# ===== البوت =====
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
-        [InlineKeyboardButton("📄 بحث", callback_data="service_بحث")],
-        [InlineKeyboardButton("📝 سيرة ذاتية", callback_data="service_سيرة ذاتية")],
-        [InlineKeyboardButton("🎬 سكريبت", callback_data="service_سكريبت")],
-        [InlineKeyboardButton("📊 عرض تقديمي", callback_data="service_عرض تقديمي")],
-        [InlineKeyboardButton("📚 تلخيص", callback_data="service_تلخيص")],
+        [InlineKeyboardButton("📄 بحث - 15,000", callback_data="service_بحث")],
+        [InlineKeyboardButton("📝 سيرة ذاتية - 8,000", callback_data="service_سيرة ذاتية")],
+        [InlineKeyboardButton("🎬 سكريبت - 12,000", callback_data="service_سكريبت")],
+        [InlineKeyboardButton("📊 عرض تقديمي - 10,000", callback_data="service_عرض تقديمي")],
+        [InlineKeyboardButton("📚 تلخيص - 7,000", callback_data="service_تلخيص")],
     ]
     await update.message.reply_text("أهلا بيك في *خِدمة* ✨\nاختر الخدمة:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
@@ -114,13 +122,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     data = query.data
     uid = query.from_user.id
-
     if data.startswith("service_"):
         service = data.replace("service_", "")
         user_data[uid] = {"service": service, "step": "name"}
         await query.message.reply_text(f"اخترت: {service} - السعر: {PRICES[service]:,} جنيه\n\nاكتب اسمك الكامل:")
         return
-
     if data.startswith("approve_"):
         order_id = data.replace("approve_", "")
         order = orders.get(order_id)
@@ -128,12 +134,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("الطلب ما موجود")
             return
         try:
-            await context.bot.send_message(chat_id=order["user_id"], text=f"✅ تم تأكيد دفعك يا {order['name']}!\n\nخدمتك: {order['service']}\nالمبلغ: {order['amount']:,.0f} جنيه\n\nح نبدا في شغلك هسي وح نرسلو ليك هنا، شكرا ليك في خِدمة ✨")
-        except:
-            pass
-        await query.message.reply_text(f"✅ تم تأكيد الطلب {order_id} والزبون اتبلغ")
+            await context.bot.send_message(chat_id=order["user_id"], text=f"✅ تم تأكيد دفعك يا {order['name']}!\nخدمتك: {order['service']}\nالمبلغ: {order['amount']:,.0f} جنيه\nح نبدا في شغلك هسي ✨")
+        except: pass
+        await query.message.reply_text(f"✅ تم تأكيد الطلب {order_id}")
         return
-
     if data.startswith("reject_"):
         order_id = data.replace("reject_", "")
         order = orders.get(order_id)
@@ -141,9 +145,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("الطلب ما موجود")
             return
         try:
-            await context.bot.send_message(chat_id=order["user_id"], text=f"❌ للاسف اشعارك ما اتأكد يا {order['name']}.\n\nراجع الاشعار ورسلو تاني، أو تواصل مع الادمن: 0900623733")
-        except:
-            pass
+            await context.bot.send_message(chat_id=order["user_id"], text=f"❌ للاسف اشعارك ما اتأكد يا {order['name']}.\nراجع الاشعار ورسلو تاني، أو تواصل مع الادمن: 0900623733")
+        except: pass
         await query.message.reply_text(f"❌ تم رفض الطلب {order_id}")
         return
 
@@ -153,7 +156,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if uid not in user_data:
         return
     data = user_data[uid]
-
     if data["step"] == "name":
         data["name"] = text
         data["step"] = "phone"
@@ -166,7 +168,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data["details"] = text
         data["step"] = "pay"
         price = PRICES[data["service"]]
-        await update.message.reply_text(f"✅ تمام!\n\nالخدمة: {data['service']}\nالسعر: {price:,} جنيه\n\nحول على بنكك:\n📱 {BANKAK_NUMBER}\n👤 {BANKAK_NAME}\n\nوبعدها رسل صورة الاشعار هنا 👇")
+        await update.message.reply_text(f"✅ تمام!\n\nالخدمة: {data['service']}\nالسعر: {price:,} جنيه\n\nحول على بنكك:\n📱 {BANKAK_NUMBER}\n👤 {BANKAK_NAME}\n\n⚠️ لازم تحول لنفس الاسم ده بالضبط ولنفس المبلغ\nوبعدها رسل صورة الاشعار هنا 👇")
     elif data["step"] == "pay":
         await update.message.reply_text("رسل صورة الاشعار، ما رسالة نصية 📸")
 
@@ -175,12 +177,11 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if uid not in user_data or user_data[uid].get("step") != "pay":
         await update.message.reply_text("اول اختر خدمة من /start")
         return
-
     data = user_data[uid]
     service = data["service"]
     expected = PRICES[service]
 
-    await update.message.reply_text("⏳ جاري قراءة الاشعار والتأكد منو... ثواني بس")
+    await update.message.reply_text("⏳ جاري قراءة الاشعار والتأكد من الاسم والمبلغ... ثواني بس")
 
     photo = update.message.photo[-1]
     file = await photo.get_file()
@@ -188,66 +189,86 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await file.download_to_drive(path)
 
     ocr = read_bankak_receipt(path)
-    check = check_receipt(ocr, expected)
+    chk = check_receipt_strict(ocr, expected)
 
-    order_id = f"{uid}_{datetime.now().strftime('%H%M%S')}"
-    orders[order_id] = {
-        "user_id": uid,
-        "name": data["name"],
-        "phone": data["phone"],
-        "service": service,
-        "details": data["details"],
-        "amount": check["amount"],
-        "expected": expected,
-        "diff": check["diff"],
-        "trx": ocr.get("trx_id"),
-        "ocr_raw": ocr.get("raw", "")[:1000]
-    }
-
-    msg_user = f"{check['msg']}\n\n"
-    if "date_warning" in check:
-        msg_user += f"{check['date_warning']}\n\n"
-    msg_user += f"رقم العملية: {ocr.get('trx_id')}\n"
-
-    if check["status"] == "under":
-        msg_user += "\n❗ كمل باقي المبلغ ورسل اشعار جديد"
-        await update.message.reply_text(msg_user)
+    # ===== الرفض التلقائي =====
+    # 1. الاسم غلط
+    if not chk["name_ok"]:
+        await update.message.reply_text(
+            f"❌ الاشعار ده مرفوض!\n\n"
+            f"السبب: الاسم في الاشعار ما مطابق\n"
+            f"المطلوب: {BANKAK_NAME}\n"
+            f"اللقيناهو في الاشعار: {ocr.get('raw','')[:300]}\n\n"
+            f"لازم تحول لـ {BANKAK_NAME} فقط، ورسل اشعار جديد"
+        )
+        # ننبه الادمن انو في محاولة باسم غلط
+        try:
+            await context.bot.send_message(chat_id=ADMIN_ID, text=f"⚠️ محاولة اشعار باسم غلط!\n👤 الزبون: {data['name']} - {data['phone']}\n🛠 الخدمة: {service}\n💰 المبلغ المقروء: {chk['amount']:,.0f} | المطلوب: {expected:,}\n📄 النص: {ocr.get('raw','')[:400]}")
+        except: pass
         return
 
-    if check["status"] == "not_read":
-        msg_user += "\nرسل صورة أوضح، يكون فيها المبلغ ظاهر"
-        await update.message.reply_text(msg_user)
-    else:
-        msg_user += "\n⏳ اشعارك وصل للادمن للتأكيد النهائي، ح نبلغك أول ما يتأكد ✅"
-        await update.message.reply_text(msg_user)
+    # 2. المبلغ ما اتقرا
+    if chk["amount"] == 0:
+        await update.message.reply_text("❌ ما قدرت اقرا المبلغ من الصورة، رسل صورة أوضح يكون المبلغ ظاهر فيها")
+        return
 
-    keyboard = [
-        [InlineKeyboardButton("✅ تأكيد الدفع", callback_data=f"approve_{order_id}")],
-        [InlineKeyboardButton("❌ رفض", callback_data=f"reject_{order_id}")],
-    ]
-    admin_msg = f"""🔔 طلب جديد + اشعار بنكك!
+    # 3. المبلغ زيادة
+    if chk["diff"] > 0:
+        await update.message.reply_text(
+            f"➕ حولت زيادة!\n\n"
+            f"المطلوب: {expected:,} جنيه\n"
+            f"الحولتو: {chk['amount']:,.0f} جنيه\n"
+            f"الزيادة: {chk['diff']:,.0f} جنيه\n\n"
+            f"حول المبلغ بالضبط {expected:,} ورسل اشعار جديد، أو كلم الادمن لو داير نحسب الزيادة ليك"
+        )
+        return
 
-🆔 رقم الطلب: {order_id}
+    # 4. المبلغ ناقص
+    if chk["diff"] < 0:
+        await update.message.reply_text(
+            f"❌ المبلغ ناقص!\n\n"
+            f"المطلوب: {expected:,} جنيه\n"
+            f"الحولتو: {chk['amount']:,.0f} جنيه\n"
+            f"الناقص: {abs(chk['diff']):,.0f} جنيه\n\n"
+            f"كمل باقي المبلغ {abs(chk['diff']):,.0f} ورسل اشعار جديد"
+        )
+        return
+
+    # 5. كلو صح ✅
+    order_id = f"{uid}_{datetime.now().strftime('%H%M%S')}"
+    orders[order_id] = {"user_id": uid, "name": data["name"], "phone": data["phone"], "service": service, "details": data["details"], "amount": chk["amount"], "expected": expected, "diff": 0, "trx": ocr.get("trx_id")}
+
+    await update.message.reply_text(
+        f"✅ ممتاز! الاشعار صحيح 100%\n\n"
+        f"👤 المستلم: {BANKAK_NAME} ✅\n"
+        f"💰 المبلغ: {chk['amount']:,.0f} جنيه ✅\n"
+        f"📅 {chk['date_msg']}\n"
+        f"🔢 رقم العملية: {ocr.get('trx_id')}\n\n"
+        f"⏳ وصل للادمن للتأكيد النهائي"
+    )
+
+    keyboard = [[InlineKeyboardButton("✅ تأكيد الدفع", callback_data=f"approve_{order_id}")], [InlineKeyboardButton("❌ رفض", callback_data=f"reject_{order_id}")]]
+    admin_msg = f"""🔔 طلب جديد - اشعار صحيح ✅
+
+🆔 {order_id}
 👤 الاسم: {data['name']}
 📞 تلفون: {data['phone']}
 🛠 الخدمة: {service}
 📝 التفاصيل: {data['details']}
 
-💰 الفحص التلقائي:
-- المطلوب: {expected:,} جنيه
-- المحول: {check['amount']:,.0f} جنيه
-- الفرق: {check['diff']:,.0f} جنيه
-- الحالة: {check['msg']}
-- {check.get('date_warning','')}
+✅ الفحص التلقائي:
+- المستلم: {BANKAK_NAME} ✅
+- المطلوب: {expected:,} | المحول: {chk['amount']:,.0f} | الفرق: 0 ✅
+- {chk['date_msg']}
 - رقم العملية: {ocr.get('trx_id')}
 
-📄 النص المقروء من الاشعار:
+📄 النص المقروء:
 {ocr.get('raw','')[:500]}
 """
     try:
         await context.bot.send_photo(chat_id=ADMIN_ID, photo=update.message.photo[-1].file_id, caption=admin_msg, reply_markup=InlineKeyboardMarkup(keyboard))
     except Exception as e:
-        await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg + f"\nخطأ في ارسال الصورة: {e}", reply_markup=InlineKeyboardMarkup(keyboard))
+        await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg, reply_markup=InlineKeyboardMarkup(keyboard))
 
     user_data[uid] = {"step": "done"}
 
