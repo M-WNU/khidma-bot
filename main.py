@@ -208,14 +208,19 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("اكتب رقم العملية المكتوب في الاشعار:")
 
 def main():
-    if not TOKEN: print("TOKEN ناقص"); return
-    app=ApplicationBuilder().token(TOKEN).build()
+    if not TOKEN:
+        print("TOKEN ناقص")
+        return
+    from telegram.ext import Application
+    app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin))
     app.add_handler(CallbackQueryHandler(on_cb_user, pattern="^(svc_|track|myorders|home)"))
     app.add_handler(CallbackQueryHandler(on_cb_admin, pattern="^(approve_|reject_|rej_|reject_custom_|cancel_|done_|reply_|admin_)"))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    print("البوت شغال V4 FINAL"); app.run_polling()
+    print("البوت شغال V4 FINAL")
+    app.run_polling(drop_pending_updates=True)
 
-if __name__=="__main__": main()
+if __name__ == "__main__":
+    main()
