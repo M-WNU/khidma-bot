@@ -1,146 +1,101 @@
-import os, re, sqlite3, threading, logging, traceback
-from datetime import datetime, timedelta, date
+import os, re, json, hashlib, sqlite3, logging, io, random
+from datetime import date, timedelta, datetime
+from PIL import Image, ImageOps, ImageEnhance
 import requests
-from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ConversationHandler, ContextTypes, filters
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
-OCR_API_KEY = os.environ.get("OCR_API_KEY", "helloworld")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# ====== بياناتك الثابتة ======
+TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+OCR_API_KEY = os.getenv("OCR_API_KEY", "helloworld")
 OUR_NAME = "عبدالله ادم محمد سليمان"
-OUR_ACCOUNT = "0525010013259001"
-OUR_ACCOUNT_DISPLAY = "0525 0100 1325 9001"
-OUR_NAME_PARTS = ["عبدالله", "ادم", "محمد", "سليمان"]
+OUR_ACCOUNT = "9879847"
+OUR_ACCOUNT_DISPLAY = "9879847"
+WHATSAPP = os.getenv("WHATSAPP", "0910000000")
+SHOP_NAME = "متجر عبدالله للخدمات ✅"
 
-app_flask = Flask(__name__)
-@app_flask.route("/")
-def home(): return "Bot is alive!", 200
-def run_flask(): app_flask.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
-threading.Thread(target=run_flask, daemon=True).start()
-
-DB_FILE = "orders.db"
-def init_db():
-    con = sqlite3.connect(DB_FILE); cur = con.cursor()
-    cur.execute("""CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT, name TEXT, phone TEXT, service TEXT, expected INTEGER, paid INTEGER, trx_id TEXT, status TEXT DEFAULT 'pending', photo_id TEXT, details TEXT, created_at TEXT)""")
-    try: cur.execute("SELECT details FROM orders LIMIT 1")
-    except: cur.execute("ALTER TABLE orders ADD COLUMN details TEXT DEFAULT ''")
-    con.commit(); con.close()
-init_db()
-def save_order(uid, username, name, phone, service, expected, paid, trx_id, photo_id, details):
-    con = sqlite3.connect(DB_FILE); cur = con.cursor()
-    cur.execute("INSERT INTO orders (user_id, username, name, phone, service, expected, paid, trx_id, status, photo_id, details, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (uid, username, name, phone, service, expected, paid, trx_id, 'pending', photo_id, details, datetime.now().strftime("%Y-%m-%d %H:%M")))
-    oid = cur.lastrowid; con.commit(); con.close(); return oid
-def is_trx_used(trx):
-    if not trx or len(trx)<5: return False
-    con = sqlite3.connect(DB_FILE); cur = con.cursor(); cur.execute("SELECT id FROM orders WHERE trx_id=? AND status!='rejected'", (trx,)); r=cur.fetchone(); con.close(); return r is not None
-def update_order_status(oid, st):
-    con = sqlite3.connect(DB_FILE); cur = con.cursor(); cur.execute("UPDATE orders SET status=? WHERE id=?", (st, oid)); con.commit(); con.close()
-def get_order(oid):
-    con = sqlite3.connect(DB_FILE); cur = con.cursor(); cur.execute("SELECT * FROM orders WHERE id=?", (oid,)); r=cur.fetchone(); con.close(); return r
-def get_pending():
-    con = sqlite3.connect(DB_FILE); cur = con.cursor(); cur.execute("SELECT * FROM orders WHERE status='pending' ORDER BY id DESC LIMIT 20"); rows=cur.fetchall(); con.close(); return rows
-def get_stats():
-    t=date.today().strftime("%Y-%m-%d"); con=sqlite3.connect(DB_FILE); cur=con.cursor()
-    cur.execute("SELECT COUNT(*), COALESCE(SUM(paid),0) FROM orders WHERE created_at LIKE ? AND status='approved'", (t+"%",)); ap=cur.fetchone()
-    cur.execute("SELECT COUNT(*) FROM orders WHERE created_at LIKE ?", (t+"%",)); total=cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM orders WHERE status='pending'"); pend=cur.fetchone()[0]; con.close(); return total, ap[0], ap[1], pend
-
-CATEGORIES = {"cat_cv":"📄 السيرة الذاتية والتوظيف","cat_study":"📚 الدراسة والبحوث","cat_design":"🎨 التصميم","cat_business":"💼 الأعمال","cat_other":"✨ خدمات اخرى"}
+# ====== الخدمات والاسعار ======
 SERVICES = {
-    "cv_new":("📄 سيرة ذاتية جديدة",5000,"cat_cv"), "cv_update":("♻️ تعديل سيرة ذاتية",3000,"cat_cv"),
-    "cover_letter":("✉️ خطاب تغطية",3000,"cat_cv"), "linkedin":("💼 لينكدإن",5000,"cat_cv"),
-    "presentation":("📊 عرض تقديمي",10000,"cat_study"), "research":("📚 بحث جامعي",15000,"cat_study"),
-    "assignment":("📝 واجب / اسايمنت",7000,"cat_study"), "thesis":("🎓 مشروع تخرج",25000,"cat_study"),
-    "logo":("🔰 شعار Logo",12000,"cat_design"), "design":("🎨 تصميم سوشيال ميديا",8000,"cat_design"),
-    "business_card":("💳 كرت عمل",5000,"cat_design"), "poster":("🖼️ بوستر / اعلان",8000,"cat_design"),
-    "business_plan":("📈 خطة عمل",20000,"cat_business"), "cv_ar_en":("🌐 ترجمة CV",4000,"cat_business"),
-    "other":("❓ طلب مخصص",0,"cat_other"),
+    "cv": {"name": "📄 سيرة ذاتية احترافية", "price": 10000, "time": "خلال 24 ساعة", "desc": "سيرة ذاتية CV احترافية بالعربي والانجليزي"},
+    "card": {"name": "💳 كرت شخصي / عمل", "price": 15000, "time": "خلال 24 ساعة", "desc": "تصميم كرت فخم وجاهز للطباعة"},
+    "presentation": {"name": "📊 عرض تقديمي", "price": 20000, "time": "خلال يومين", "desc": "عرض PowerPoint احترافي"},
+    "poster": {"name": "🖼️ بوستر / اعلان", "price": 12000, "time": "خلال 24 ساعة", "desc": "بوستر سوشيال ميديا جذاب"},
+    "custom": {"name": "✨ طلب مخصص", "price": 0, "time": "حسب الاتفاق", "desc": "عندك فكرة تانية؟ اطلبها هنا"},
 }
+DISCOUNTS = {"FIRST10": 0.10, "FRIEND": 0.10}
 
-# ===== اسئلة المواصفات لكل منتج - هنا السر =====
-QUESTIONS = {
-    "business_card": [
-        "💳 كرت عمل - سؤال 1/4:\nاكتب اسمك زي ما داير يظهر في الكرت؟",
-        "سؤال 2/4:\nوظيفتك / مجالك شنو؟ (مثلا: مصمم، محاسب...)",
-        "سؤال 3/4:\nرقم تلفونك وايميلك العايزهم في الكرت؟",
-        "سؤال 4/4:\nلونك المفضل؟ وشكل الكرت دايرو عمودي ولا افقي؟",
-    ],
-    "cv_new": [
-        "📄 سيرة ذاتية - سؤال 1/4:\nالوظيفة الانت مقدم ليها شنو؟",
-        "سؤال 2/4:\nاكتب خبراتك السابقة (وين اشتغلت وكم سنة)؟",
-        "سؤال 3/4:\nتعليمك شنو؟ (جامعة، تخصص، سنة التخرج)",
-        "سؤال 4/4:\nمهاراتك؟ ولغاتك؟ (عربي/انجليزي)",
-    ],
-    "cv_update": ["رسل سيرتك القديمة كملف او صورة، واكتب شنو داير تعدل فيها؟"],
-    "cover_letter": ["خطاب التغطية لوظيفة شنو؟ وفي ياتو شركة؟ واكتب خبرتك في سطرين؟"],
-    "linkedin": ["رسل رابط حساب لينكدإن حقك، والوظيفة الانت مستهدفها شنو؟"],
-    "presentation": [
-        "📊 عرض تقديمي - سؤال 1/4:\nموضوع العرض شنو بالضبط؟",
-        "سؤال 2/4:\nكم شريحة داير؟ (مثلا 10 شرائح)",
-        "سؤال 3/4:\nبالعربي ولا انجليزي؟",
-        "سؤال 4/4:\nمتين دايرو؟ وعندك محتوى جاهز ولا نجهزو ليك؟",
-    ],
-    "research": [
-        "📚 بحث جامعي - سؤال 1/4:\nعنوان البحث شنو؟",
-        "سؤال 2/4:\nكم صفحة؟ والجامعة واسم المادة؟",
-        "سؤال 3/4:\nمتين التسليم؟",
-        "سؤال 4/4:\nعندك مراجع او ملاحظات من الدكتور؟",
-    ],
-    "assignment": ["الواجب عن شنو؟ ومتين التسليم؟ ورسل صورة الواجب لو عندك؟"],
-    "thesis": ["عنوان مشروع التخرج؟ وكم فصل؟ ومتين التسليم؟"],
-    "logo": [
-        "🔰 شعار - سؤال 1/3:\nاسم البراند / المحل شنو؟",
-        "سؤال 2/3:\nمجالك شنو؟ (مطعم، محل ملابس...)",
-        "سؤال 3/3:\nالوانك المفضلة؟ وشكل الشعار دايرو كيف؟",
-    ],
-    "design": ["التصميم عن شنو؟ (اعلان، بوست...) واكتب النص العايزو يتكتب في التصميم؟ والالوان؟"],
-    "poster": ["البوستر لمناسبة شنو؟ واكتب النص العايزو فيهو؟ ومتين دايرو؟"],
-    "business_plan": ["المشروع شنو؟ وراس مالك كم؟ ومتين دايرو؟"],
-    "cv_ar_en": ["رسل سيرتك كملف، وداير تترجمها من عربي لانجليزي ولا العكس؟"],
-    "other": ["اشرح طلبك المخصص بالتفصيل: شنو داير؟ ومتين دايرو؟ وميزانيتك كم؟"],
-}
+# ====== قاعدة البيانات ======
+def db():
+    c = sqlite3.connect("orders.db"); return c
+def init_db():
+    c=db(); cur=c.cursor()
+    cur.execute("CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT, service TEXT, details TEXT, price INTEGER, status TEXT, trx_id TEXT, img_hash TEXT, created_at TEXT, lang TEXT)")
+    cur.execute("CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, username TEXT, points INTEGER DEFAULT 0, orders_count INTEGER DEFAULT 0, lang TEXT DEFAULT 'ar')")
+    c.commit(); c.close()
+init_db()
 
-CHOOSE_CAT, CHOOSE_SERVICE, GET_PHONE, GET_NAME, GET_DETAILS, GET_RECEIPT = range(6)
+def get_user(uid):
+    c=db(); cur=c.cursor(); cur.execute("SELECT * FROM users WHERE user_id=?", (uid,)); r=cur.fetchone(); c.close(); return r
+def save_user(uid, username, lang="ar"):
+    c=db(); cur=c.cursor(); cur.execute("INSERT OR IGNORE INTO users(user_id,username,points,orders_count,lang) VALUES(?,?,?,?,?)", (uid, username, 0, 0, lang)); c.commit(); c.close()
+def add_points(uid, p=10):
+    c=db(); cur=c.cursor(); cur.execute("UPDATE users SET points=points+?, orders_count=orders_count+1 WHERE user_id=?", (p, uid)); c.commit(); c.close()
 
+# ====== ادوات ======
 def normalize_arabic(t):
     if not t: return ""
-    t=t.lower(); t=re.sub(r'[أإآ]','ا',t); t=t.replace('ة','ه').replace('ى','ي').replace('ؤ','و'); t=re.sub(r'[^\w\s]',' ',t); return re.sub(r'\s+',' ',t).strip()
+    t=t.replace("أ","ا").replace("إ","ا").replace("آ","ا").replace("ة","ه").replace("ى","ي").replace("ؤ","و").replace("ئ","ي")
+    return t.lower()
+def extract_trx_id(raw):
+    m=re.search(r'(\d{8,20})', raw or "")
+    return m.group(1) if m else ""
+def img_hash(b): return hashlib.md5(b).hexdigest()
+
+# ====== OCR + قلب الالوان للاشعار الاخضر ======
+def preprocess_image(image_bytes):
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        gray = img.convert("L")
+        inverted = ImageOps.invert(gray.convert("RGB")).convert("L")
+        enhanced = ImageEnhance.Contrast(inverted).enhance(2.0)
+        buf=io.BytesIO(); enhanced.save(buf, format="JPEG", quality=95); return buf.getvalue()
+    except Exception as e:
+        logger.error(f"Preprocess: {e}"); return image_bytes
 
 def ocr_image(image_bytes):
-    # يحاول 3 مرات - لو فشل ما بيقول شبكة ضعيفة
-    attempts = [
-        {"apikey": OCR_API_KEY, "language": "ara", "OCREngine": "2", "scale": True, "isOverlayRequired": False},
-        {"apikey": OCR_API_KEY, "language": "ara", "OCREngine": "1", "scale": True, "isOverlayRequired": False},
-        {"apikey": OCR_API_KEY, "language": "eng", "OCREngine": "2", "scale": True, "isOverlayRequired": False},
-    ]
-    for att in attempts:
-        try:
-            r=requests.post("https://api.ocr.space/parse/image", files={"file": ("receipt.jpg", image_bytes)}, data=att, timeout=60)
-            j=r.json()
-            if j.get("IsErroredOnProcessing"): continue
-            raw="".join([x.get("ParsedText","")+"\n" for x in j.get("ParsedResults",[])])
-            if len(raw.strip())>10: return {"raw": raw, "error": None}
-        except Exception as e: logger.error(f"OCR attempt failed: {e}"); continue
+    for img_data in [preprocess_image(image_bytes), image_bytes]:
+        for att in [
+            {"apikey": OCR_API_KEY, "language": "ara", "OCREngine": "2", "scale": True, "isOverlayRequired": False},
+            {"apikey": OCR_API_KEY, "language": "ara", "OCREngine": "1", "scale": True, "isOverlayRequired": False},
+            {"apikey": OCR_API_KEY, "language": "eng", "OCREngine": "2", "scale": True, "isOverlayRequired": False},
+        ]:
+            try:
+                r=requests.post("https://api.ocr.space/parse/image", files={"file": ("receipt.jpg", img_data)}, data=att, timeout=60)
+                j=r.json()
+                if j.get("IsErroredOnProcessing"): continue
+                raw="".join([x.get("ParsedText","")+"\n" for x in j.get("ParsedResults",[])])
+                if len(raw.strip())>10: return {"raw": raw, "error": None}
+            except Exception as e: logger.error(f"OCR: {e}"); continue
     return {"raw": "", "error": "all_failed"}
 
-def extract_trx_id(raw):
-    nums=re.findall(r'\b\d{8,}\b', raw.replace(",",""))
-    for n in nums:
-        if n not in ["10000","15000","5000","8000"]: return n
-    return nums[0] if nums else ""
-
 def check_receipt(raw, expected):
-    raw_norm=normalize_arabic(raw); raw_nospace=re.sub(r'\s+','',raw)
+    raw_norm=normalize_arabic(raw); clean=re.sub(r'\s+',' ',raw)
+    to_match=re.search(r'الى حساب\s*[:\s]*([\d\s]{10,25})', clean)
+    from_match=re.search(r'من حساب\s*[:\s]*([\d\s]{10,25})', clean)
+    to_account=re.sub(r'\D','', to_match.group(1)) if to_match else ""
+    from_account=re.sub(r'\D','', from_match.group(1)) if from_match else ""
+    if OUR_ACCOUNT in from_account:
+        return {"is_my_outgoing": True, "raw": raw, "to_account": to_account}
+    acc_ok = OUR_ACCOUNT in to_account
     today=date.today(); yest=today-timedelta(days=1); date_ok=False; found=""
     for d in [today, yest]:
         for fmt in [d.strftime("%d-%b-%Y"), d.strftime("%d/%m/%Y"), d.strftime("%Y-%m-%d"), d.strftime("%d-%m-%Y")]:
             if fmt.lower() in raw.lower(): date_ok=True; found=fmt; break
         if date_ok: break
-    name_found=sum(1 for p in OUR_NAME_PARTS if normalize_arabic(p) in raw_norm); name_ok=name_found>=3; acc_ok=OUR_ACCOUNT in raw_nospace
     amounts=[]
     for m in re.findall(r'[\d,]+', raw):
         try:
@@ -153,168 +108,252 @@ def check_receipt(raw, expected):
     if not amount_ok and amounts: paid=max(amounts); diff=paid-expected
     forgery={"مكتملة":"مكتمل" in raw_norm, "بنكك":"بنكك" in raw_norm, "رقم العملية":"رقم العمليه" in raw_norm, "من حساب":"من حساب" in raw_norm, "الى حساب":"الى حساب" in raw_norm, "المبلغ":"المبلغ" in raw_norm, "التاريخ":"التاريخ" in raw_norm}
     missing=[k for k,v in forgery.items() if not v]
-    return {"date_ok":date_ok,"found_date":found,"name_ok":name_ok,"account_ok":acc_ok,"amount_ok":amount_ok,"paid":paid,"diff":diff,"is_suspicious":len(missing)>=2,"missing_format":missing,"trx_id":extract_trx_id(raw),"raw":raw}
+    return {"date_ok":date_ok,"found_date":found,"account_ok":acc_ok,"to_account":to_account,"amount_ok":amount_ok,"paid":paid,"diff":diff,"is_suspicious":len(missing)>=3,"missing_format":missing,"trx_id":extract_trx_id(raw),"raw":raw}
 
-def cat_kb(): return InlineKeyboardMarkup([[InlineKeyboardButton(v, callback_data=k)] for k,v in CATEGORIES.items()])
-def svc_kb(cat):
-    kb=[[InlineKeyboardButton(f"{v[0]} - {v[1]:,} ج" if v[1]>0 else v[0], callback_data=f"svc_{k}")] for k,v in SERVICES.items() if v[2]==cat]
-    kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="back_cat")]); return InlineKeyboardMarkup(kb)
-def cancel_kb(): return InlineKeyboardMarkup([[InlineKeyboardButton("❌ الغاء الطلب", callback_data="cancel")]])
+# ====== لوحات المفاتيح ======
+def main_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🛒 اطلب هسي", callback_data="order"), InlineKeyboardButton("💰 الاسعار", callback_data="prices")],
+        [InlineKeyboardButton("📸 اعمالنا", callback_data="works"), InlineKeyboardButton("⭐ اراء الزبائن", callback_data="reviews")],
+        [InlineKeyboardButton("📦 طلباتي", callback_data="myorders"), InlineKeyboardButton("📞 تواصل مع الادمن", callback_data="contact")],
+    ])
+def services_kb():
+    btns=[]
+    for k,v in SERVICES.items(): btns.append([InlineKeyboardButton(f"{v['name']} - {v['price'] if v['price'] else 'حسب الاتفاق'} ج", callback_data=f"svc:{k}")])
+    btns.append([InlineKeyboardButton("🔙 رجوع", callback_data="home")]); return InlineKeyboardMarkup(btns)
 
+def prices_text():
+    t=f"💰 *اسعار {SHOP_NAME}*\n\n"
+    for k,v in SERVICES.items():
+        p=f"{v['price']} جنيه" if v['price'] else "حسب الاتفاق"
+        t+=f"{v['name']}\n💵 السعر: {p}\n⏱️ التسليم: {v['time']}\n📝 {v['desc']}\n\n"
+    t+=f"🎁 كود خصم: `FIRST10` خصم 10% لاول طلب\n💳 الدفع: بنكك - {OUR_NAME} - {OUR_ACCOUNT_DISPLAY}"
+    return t
+
+# ====== الرد الذكي على اي سؤال ======
+async def smart_reply(update, text):
+    n=normalize_arabic(text)
+    if any(x in n for x in ["سلام","اهلا","هاي","مرحبا","صباح","مساء","السلام"]):
+        await update.message.reply_text(f"اهلا بيك نورت {SHOP_NAME} 😍\nتحب تطلب شنو اليوم؟", reply_markup=main_kb()); return True
+    if any(x in n for x in ["بكم","سعر","اسعار","تكلفه","تكلفة","price","كم"]):
+        await update.message.reply_text(prices_text(), parse_mode="Markdown", reply_markup=main_kb()); return True
+    if any(x in n for x in ["كيف اطلب","طريقه الطلب","طريقة","اطلب كيف","order"]):
+        await update.message.reply_text("🛒 *طريقة الطلب سهلة:*\n1️⃣ اختار الخدمة\n2️⃣ اكتب التفاصيل\n3️⃣ حول على بنكك\n4️⃣ رسل الاشعار\n5️⃣ بنأكد ليك ونسلمك ✅", parse_mode="Markdown", reply_markup=services_kb()); return True
+    if any(x in n for x in ["كيف ادفع","دفع","بنكك","تحويل","ادفع كيف","payment"]):
+        await update.message.reply_text(f"💳 *الدفع على بنكك:*\nالاسم: {OUR_NAME}\nالحساب: `{OUR_ACCOUNT_DISPLAY}`\nبعد التحويل رسل الاشعار هنا 📸", parse_mode="Markdown"); return True
+    if any(x in n for x in ["كم زمن","متين","زمن","تاخد كم","تسليم","متى"]):
+        await update.message.reply_text("⏱️ *زمن التسليم:*\n📄 سيرة ذاتية: 24 ساعة\n💳 كرت: 24 ساعة\n📊 عرض: يومين\n🖼️ بوستر: 24 ساعة\n⚡ عندنا خدمة مستعجلة لو مستعجل!", parse_mode="Markdown"); return True
+    if any(x in n for x in ["وين","مكانك","موقع","عنوان","واتساب","رقمك","تلفون"]):
+        await update.message.reply_text(f"📍 احنا اونلاين، بنشتغل تليجرام وواتساب\n📱 واتساب: {WHATSAPP}\n📞 تليجرام: هنا طوالي", reply_markup=main_kb()); return True
+    if any(x in n for x in ["طلبي","تتبع","وصل وين","track","حاله","حالة"]):
+        await update.message.reply_text("📦 عشان اتتبع طلبك، اكتب `/track` ورقم الطلب\nمثال: `/track 5`\nاو دوس طلباتي", reply_markup=main_kb()); return True
+    if any(x in n for x in ["الغي","استرجاع","الغاء","ارجع","refund","cancel"]):
+        await update.message.reply_text("📜 *سياسة الالغاء:*\n- قبل ما نبدا الشغل: استرجاع كامل ✅\n- بعد ما بدينا: تعديل مجاني مرة واحدة ✅\n- لو عايز تلغي، اكتب `/cancel` ورقم الطلب"); return True
+    if any(x in n for x in ["تعديل","عدل","غير","modify"]):
+        await update.message.reply_text("✏️ التعديل مجاني مرة واحدة لأي طلب ✅\nرسل لي التعديل العايزو، ورقم الطلب"); return True
+    if any(x in n for x in ["غالي","غاليه","سعر عالي","expensive"]):
+        await update.message.reply_text("😍 عندنا ليك خصم! استخدم كود `FIRST10` خصم 10%\nوالجودة تستاهل والله، شوف اعمالنا 👇", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📸 اعمالنا", callback_data="works")]])); return True
+    if any(x in n for x in ["مستعجل","سريع","urgent","بكره","بكرة"]):
+        await update.message.reply_text("⚡ عندنا خدمة مستعجلة! رسل طلبك هسي واكتب `مستعجل` وحنحاول نخلصو ليك اسرع ما يمكن"); return True
+    if any(x in n for x in ["شكرا","تمام","اوكي","تسلم","ممتاز","جميل"]):
+        await update.message.reply_text("العفو 😍 نورتنا! تحب تطلب خدمة تانية؟", reply_markup=main_kb()); return True
+    if any(x in n for x in ["روبوت","زول","بشر","انت منو","انت مين"]):
+        await update.message.reply_text("انا مساعد المتجر 🤖، بس الادمن عبدالله بيراجع كل الطلبات بنفسو وبيسلمك الشغل ✅"); return True
+    if any(x in n for x in ["خصم","عرض","تخفيض","discount","offer"]):
+        await update.message.reply_text("🎁 عندك خصم 10% بكود `FIRST10`\nولو جبت صاحبك، انت وهو تاخدو خصم 10% بكود `FRIEND`"); return True
+    return False
+
+# ====== الاوامر ======
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    await update.message.reply_text("👋 اهلا بيك في متجر KHIDMA ✨\n\nاختار القسم:", reply_markup=cat_kb()); return CHOOSE_CAT
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query
-    if q: await q.answer(); await q.edit_message_text("❌ تم الغاء الطلب. دوس /start عشان تبدا تاني")
-    else: await update.message.reply_text("❌ تم الغاء الطلب. دوس /start")
-    context.user_data.clear(); return ConversationHandler.END
-async def choose_cat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    if q.data=="cancel": return await cancel(update, context)
-    context.user_data["cat"]=q.data; await q.edit_message_text(f"✅ {CATEGORIES[q.data]}\n\nاختار الخدمة:", reply_markup=svc_kb(q.data)); return CHOOSE_SERVICE
-async def choose_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer()
-    if q.data=="cancel": return await cancel(update, context)
-    if q.data=="back_cat": await q.edit_message_text("اختار القسم:", reply_markup=cat_kb()); return CHOOSE_CAT
-    key=q.data.replace("svc_",""); context.user_data["service_key"]=key; context.user_data["service_name"], context.user_data["expected"], _ = SERVICES[key]
-    await q.edit_message_text(f"✅ اخترت: {context.user_data['service_name']} - {context.user_data['expected']:,} جنيه\n\n📱 رسل رقم تلفونك (واتساب):", reply_markup=cancel_kb()); return GET_PHONE
-async def get_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    phone=update.message.text.strip()
-    if not re.match(r'^\+?[\d\s]{9,15}$', phone): await update.message.reply_text("⚠️ الرقم ما صحيح، رسل زي 0912345678:"); return GET_PHONE
-    context.user_data["phone"]=phone; await update.message.reply_text("👤 رسل اسمك الكامل:", reply_markup=cancel_kb()); return GET_NAME
-async def get_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    name=update.message.text.strip()
-    if len(name)<3: await update.message.reply_text("⚠️ الاسم قصير، رسل اسمك الكامل:"); return GET_NAME
-    context.user_data["name"]=name; context.user_data["details"]=""; context.user_data["q_index"]=0
-    key=context.user_data.get("service_key","other"); qs=QUESTIONS.get(key, QUESTIONS["other"])
-    context.user_data["questions"]=qs
-    await update.message.reply_text(f"📝 **مواصفات {context.user_data['service_name']}**\n\n{qs[0]}", parse_mode="Markdown", reply_markup=cancel_kb())
-    return GET_DETAILS
+    u=update.effective_user; save_user(u.id, u.username or u.first_name)
+    await update.message.reply_text(f"اهلا بيك {u.first_name} 😍\n\n🏪 *{SHOP_NAME}*\nسيرة ذاتية | كروت | عروض | بوسترات\n\nضمان استرجاع ✅ تعديل مجاني ✅ تسليم سريع ✅", parse_mode="Markdown", reply_markup=main_kb())
 
-async def get_details(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # يقبل اي شي: نص، صورة، ملف، فويس - وما بيقول ما فهمت ابدا
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🆘 *المساعدة:*\n/start - القائمة الرئيسية\n/prices - الاسعار\n/myorders - طلباتي\n/track 5 - تتبع طلب رقم 5\n/contact - التواصل مع الادمن\n/works - اعمالنا\n/reviews - اراء الزبائن\n/cancel - الغاء طلب", parse_mode="Markdown", reply_markup=main_kb())
+
+async def prices_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(prices_text(), parse_mode="Markdown", reply_markup=main_kb())
+
+async def myorders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid=update.effective_user.id; c=db(); cur=c.cursor(); cur.execute("SELECT id,service,price,status,created_at FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)); rows=cur.fetchall(); c.close()
+    if not rows: await update.message.reply_text("لسة ما عندك طلبات، اطلب هسي 😍", reply_markup=services_kb()); return
+    t="📦 *طلباتك:*\n\n"
+    for r in rows: t+=f"رقم {r[0]} | {r[1]} | {r[2]} ج | {r[3]} | {r[4]}\n"
+    await update.message.reply_text(t, parse_mode="Markdown")
+
+async def track_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args: await update.message.reply_text("اكتب `/track 5` - رقم طلبك"); return
+    oid=context.args[0]; c=db(); cur=c.cursor(); cur.execute("SELECT service,price,status FROM orders WHERE id=?", (oid,)); r=cur.fetchone(); c.close()
+    if not r: await update.message.reply_text("الطلب ده ما موجود، اتاكد من الرقم"); return
+    steps={"pending_receipt":"✅ تم الاستلام ⏳ بانتظار الاشعار","pending_admin":"✅ تم تأكيد الدفع 🔄 قيد المراجعة","confirmed":"✅ تم التأكيد 🔄 شغالين فيهو","delivered":"✅ تم التسليم 🎉","rejected":"❌ تم الرفض"}
+    await update.message.reply_text(f"📦 *طلب رقم {oid}*\nالخدمة: {r[0]}\nالسعر: {r[1]} ج\nالحالة: {steps.get(r[2], r[2])}", parse_mode="Markdown")
+
+async def contact_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"📞 *تواصل مع الادمن:*\nواتساب: {WHATSAPP}\nاو اكتب رسالتك هنا وحنوصلها للادمن طوالي", parse_mode="Markdown")
+    context.user_data["contacting"]=True
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("عشان تلغي، اكتب رقم الطلب، مثلا `الغي 5`")
+
+async def works_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("📸 *اعمالنا:*\n📄 سيرة ذاتية - طلبها 50 زبون واتقبلو في شغل\n💳 كرت عمل فخم - جاهز للطباعة\n📊 عرض تقديمي - لشركات وطلاب\n\nاطلب هسي وخلينا نعمل ليك زيها 😍", reply_markup=services_kb())
+
+async def reviews_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("⭐ *اراء الزبائن:*\n⭐⭐⭐⭐⭐ `شغل ممتاز وسريع، السي في اتقبلت` - احمد\n⭐⭐⭐⭐⭐ `الكرت طلع فخم شديد` - مريم\n⭐⭐⭐⭐⭐ `التعامل راقي والتسليم في وقتو` - محمد\n\nقيّم بعد ما تستلم طلبك 😍")
+
+async def dashboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID: return
+    c=db(); cur=c.cursor(); cur.execute("SELECT COUNT(*), SUM(price) FROM orders WHERE status='confirmed'"); a=cur.fetchone(); cur.execute("SELECT COUNT(*) FROM orders WHERE status LIKE 'pending%'"); b=cur.fetchone(); c.close()
+    await update.message.reply_text(f"📊 *لوحة التحكم:*\n✅ طلبات مؤكدة: {a[0]}\n💰 اجمالي: {a[1] or 0} ج\n⏳ معلقة: {b[0]}", parse_mode="Markdown")
+
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID: return
+    msg=" ".join(context.args)
+    if not msg: await update.message.reply_text("اكتب `/broadcast رسالتك`"); return
+    c=db(); cur=c.cursor(); cur.execute("SELECT user_id FROM users"); rows=cur.fetchall(); c.close()
+    sent=0
+    for (uid,) in rows:
+        try: await context.bot.send_message(uid, f"📣 *اعلان:*\n{msg}", parse_mode="Markdown"); sent+=1
+        except: pass
+    await update.message.reply_text(f"تم الارسال لـ {sent} زبون ✅")
+
+async def deliver_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID: return
+    if not context.args: await update.message.reply_text("اكتب `/deliver 5`"); return
+    oid=context.args[0]; c=db(); cur=c.cursor(); cur.execute("SELECT user_id,service FROM orders WHERE id=?", (oid,)); r=cur.fetchone()
+    if not r: await update.message.reply_text("الطلب ما موجود"); return
+    cur.execute("UPDATE orders SET status='delivered' WHERE id=?", (oid,)); c.commit(); c.close()
+    try: await context.bot.send_message(r[0], f"🎉 *تم تسليم طلبك رقم {oid}!*\nالخدمة: {r[1]}\n\nقيّم خدمتنا من 1 لـ 5 ⭐\nشكرا لثقتك فينا 😍", parse_mode="Markdown")
+    except: pass
+    await update.message.reply_text("تم التسليم ✅")
+
+# ====== ازرار ======
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query; await q.answer(); data=q.data
+    if data=="home": await q.message.reply_text("القائمة الرئيسية", reply_markup=main_kb())
+    elif data=="prices": await q.message.reply_text(prices_text(), parse_mode="Markdown", reply_markup=main_kb())
+    elif data=="works": await works_cmd(update, context)
+    elif data=="reviews": await reviews_cmd(update, context)
+    elif data=="myorders": await myorders(update, context)
+    elif data=="contact": await contact_cmd(update, context)
+    elif data=="order": await q.message.reply_text("اختار الخدمة:", reply_markup=services_kb())
+    elif data.startswith("svc:"):
+        key=data.split(":")[1]; svc=SERVICES[key]; context.user_data["service"]=key; context.user_data["state"]="GET_DETAILS"
+        price=f"{svc['price']} جنيه" if svc['price'] else "حسب الاتفاق"
+        await q.message.reply_text(f"اخترت: *{svc['name']}*\n💵 {price}\n⏱️ {svc['time']}\n\nاكتب تفاصيل طلبك (اسمك، خبرتك، الالوان العايزها...)\nاو دوس تخطي", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ تخطي", callback_data="skip_details")]]))
+    elif data=="skip_details":
+        context.user_data["details"]="بدون تفاصيل"; context.user_data["state"]="GET_DISCOUNT"
+        await q.message.reply_text("عندك كود خصم؟ اكتبو او دوس تخطي", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ تخطي", callback_data="skip_discount")]]))
+    elif data=="skip_discount":
+        await go_payment(q.message, context)
+    elif data.startswith("admin_approve:"):
+        oid=data.split(":")[1]; c=db(); cur=c.cursor(); cur.execute("SELECT user_id,service,price FROM orders WHERE id=?", (oid,)); r=cur.fetchone(); cur.execute("UPDATE orders SET status='confirmed' WHERE id=?", (oid,)); c.commit(); c.close()
+        if r:
+            add_points(r[0], 10)
+            try: await context.bot.send_message(r[0], f"✅ *تم تأكيد طلبك رقم {oid}!*\nالخدمة: {r[1]}\nشغالين فيهو هسي 🔄", parse_mode="Markdown")
+            except: pass
+        await q.message.reply_text(f"تم التأكيد ✅ طلب {oid}")
+    elif data.startswith("admin_reject:"):
+        oid=data.split(":")[1]; c=db(); cur=c.cursor(); cur.execute("SELECT user_id FROM orders WHERE id=?", (oid,)); r=cur.fetchone(); cur.execute("UPDATE orders SET status='rejected' WHERE id=?", (oid,)); c.commit(); c.close()
+        if r:
+            try: await context.bot.send_message(r[0], f"❌ طلبك رقم {oid} اترفض، تواصل مع الادمن للتفاصيل")
+            except: pass
+        await q.message.reply_text(f"تم الرفض ❌ طلب {oid}")
+
+async def go_payment(msg, context):
+    key=context.user_data.get("service"); svc=SERVICES[key]; price=svc["price"]
+    disc=context.user_data.get("discount", 0); final=int(price*(1-disc))
+    context.user_data["final_price"]=final; context.user_data["state"]="GET_RECEIPT"
+    c=db(); cur=c.cursor(); cur.execute("INSERT INTO orders(user_id,username,service,details,price,status,created_at) VALUES(?,?,?,?,?,?,?)", (msg.chat.id, msg.chat.username or "", svc["name"], context.user_data.get("details",""), final, "pending_receipt", datetime.now().strftime("%Y-%m-%d %H:%M"))); oid=cur.lastrowid; c.commit(); c.close()
+    context.user_data["order_id"]=oid
+    await msg.reply_text(f"🧾 *فاتورة رقم {oid}*\nالخدمة: {svc['name']}\nالسعر: {final} ج\n\n💳 *حول على بنكك:*\nالاسم: {OUR_NAME}\nالحساب: `{OUR_ACCOUNT_DISPLAY}`\n\nبعد التحويل رسل صورة الاشعار هنا 📸", parse_mode="Markdown")
+
+# ====== الرسائل النصية ======
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg=update.message; text=msg.text or ""
+    state=context.user_data.get("state")
+    # تواصل مع الادمن
+    if context.user_data.get("contacting"):
+        context.user_data["contacting"]=False
+        try: await context.bot.send_message(ADMIN_ID, f"📩 رسالة من @{msg.from_user.username} ({msg.from_user.id}):\n{text}")
+        except: pass
+        await msg.reply_text("تم ارسال رسالتك للادمن ✅ حيرد عليك قريب"); return
+    # الغاء
+    if "الغي" in text or "الغاء" in text:
+        m=re.search(r'(\d+)', text)
+        if m:
+            oid=m.group(1); c=db(); cur=c.cursor(); cur.execute("UPDATE orders SET status='cancelled' WHERE id=? AND user_id=?", (oid, msg.from_user.id)); c.commit(); c.close()
+            await msg.reply_text(f"تم الغاء طلب {oid} ✅"); return
+    if state=="GET_DETAILS":
+        context.user_data["details"]=text; context.user_data["state"]="GET_DISCOUNT"
+        await msg.reply_text("عندك كود خصم؟ اكتبو او دوس تخطي", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ تخطي", callback_data="skip_discount")]])); return
+    if state=="GET_DISCOUNT":
+        code=text.strip().upper()
+        if code in DISCOUNTS: context.user_data["discount"]=DISCOUNTS[code]; await msg.reply_text(f"🎁 تم تطبيق خصم {int(DISCOUNTS[code]*100)}% ✅")
+        else: context.user_data["discount"]=0; await msg.reply_text("الكود ده ما صحيح، حنكمل بدون خصم")
+        await go_payment(msg, context); return
+    # رد ذكي على اي سؤال
+    if await smart_reply(update, text): return
+    # لو ما فهم
+    await msg.reply_text("ما فهمت قصدك بالظبط 🤔\nهل قصدك كده؟", reply_markup=main_kb())
+
+# ====== الصور - الاشعار ======
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg=update.message; state=context.user_data.get("state"); oid=context.user_data.get("order_id"); expected=context.user_data.get("final_price", 0)
+    if state!="GET_RECEIPT" or not oid:
+        await msg.reply_text("لو عايز ترسل اشعار، اطلب اول من القائمة 😍", reply_markup=main_kb()); return
+    await msg.reply_text("⏳ جاري فحص الاشعار...")
     try:
-        if update.message.photo or update.message.document:
-            fid = update.message.document.file_id if update.message.document else update.message.photo[-1].file_id
-            context.user_data["details"] = context.user_data.get("details","") + f"\n[ارسل ملف: {fid}]"
-            await update.message.reply_text("✅ استلمت الملف، كمل باقي الاسئلة 👇", reply_markup=cancel_kb())
-            return GET_DETAILS
-        if update.message.voice:
-            context.user_data["details"] += "\n[ارسل فويس]"
-            await update.message.reply_text("✅ استلمت الفويس، كمل 👇", reply_markup=cancel_kb()); return GET_DETAILS
-        text = (update.message.text or "").strip()
-        if not text:
-            await update.message.reply_text("اكتب ردك هنا 👇"); return GET_DETAILS
-        # سجل الجواب
-        qs = context.user_data.get("questions", [])
-        idx = context.user_data.get("q_index", 0)
-        # شيل ارقام الاسئلة من السؤال عشان التخزين يكون نضيف
-        q_text = qs[idx] if idx < len(qs) else "سؤال"
-        context.user_data["details"] += f"\n{q_text} => {text}"
-        idx += 1; context.user_data["q_index"] = idx
-        if idx < len(qs):
-            await update.message.reply_text(f"✅ تمام!\n\n{qs[idx]}", reply_markup=cancel_kb())
-            return GET_DETAILS
-        # خلص كل الاسئلة - امشي للدفع
-        data=context.user_data; exp=data.get("expected",0)
-        await update.message.reply_text(
-            f"📋 **ملخص طلبك الكامل:**\n\n🛠 الخدمة: {data.get('service_name')}\n💰 المبلغ: {exp:,} جنيه\n👤 الاسم: {data.get('name')}\n📱 التلفون: {data.get('phone')}\n📝 المواصفات:\n{data.get('details')}\n\n💳 حول على بنكك:\n**الاسم: {OUR_NAME}**\n**الحساب: {OUR_ACCOUNT_DISPLAY}**\n\nوبعد تحول، رسل صورة الاشعار هنا 📸",
-            parse_mode="Markdown", reply_markup=cancel_kb())
-        return GET_RECEIPT
+        photo=msg.photo[-1]; f=await photo.get_file(); b=await f.download_as_bytearray(); b=bytes(b)
     except Exception as e:
-        logger.error(f"details error: {e}"); await update.message.reply_text("اكتب ردك هنا 👇"); return GET_DETAILS
+        await msg.reply_text("ما قدرت اقرا الصورة، رسلها تاني"); return
+    h=img_hash(b)
+    c=db(); cur=c.cursor(); cur.execute("SELECT id FROM orders WHERE img_hash=?", (h,)); dup=cur.fetchone()
+    if dup:
+        await msg.reply_text(f"⚠️ الاشعار ده مستخدم قبل كده في طلب رقم {dup[0]}، ما ينفع يتكرر"); return
+    ocr=ocr_image(b)
+    if ocr["error"]:
+        # لو OCR فشل، ارسل للادمن للمراجعة اليدوية
+        try: await context.bot.send_photo(ADMIN_ID, msg.photo[-1].file_id, caption=f"⚠️ OCR فشل - مراجعة يدوية\nطلب {oid} | المبلغ {expected} | @{msg.from_user.username}")
+        except: pass
+        await msg.reply_text("⚠️ الاشعار واضح لكن الفحص التلقائي ما قراه، رسلناه للادمن حيراجعو يدوي ويرجع ليك ✅"); return
+    chk=check_receipt(ocr["raw"], expected)
+    if chk.get("is_my_outgoing"):
+        await msg.reply_text(f"⚠️ ده اشعار طالع منك انت!\nانت رسلت من حسابك {OUR_ACCOUNT_DISPLAY} لزول تاني.\nالمفروض الزبون هو اليرسل ليك.\n\nالزبون لازم يحول ليك على:\nالاسم: {OUR_NAME}\nالحساب: {OUR_ACCOUNT_DISPLAY}"); return
+    if not chk["account_ok"]:
+        await msg.reply_text(f"❌ الاشعار ده ما محول ليك!\nالمستلم في الاشعار: {chk.get('to_account')}\nحسابك: {OUR_ACCOUNT_DISPLAY}\nاتاكد انو الزبون حول ليك انت."); return
+    if not chk["date_ok"]:
+        await msg.reply_text("❌ تاريخ الاشعار قديم، لازم يكون اليوم او امبارح"); return
+    if not chk["amount_ok"]:
+        await msg.reply_text(f"❌ المبلغ ما مطابق!\nالمطلوب: {expected} ج\nالمدفوع: {chk['paid']} ج\nالفرق: {chk['diff']} ج"); return
+    # نجاح - احفظ وارسل للادمن
+    c=db(); cur=c.cursor(); cur.execute("UPDATE orders SET status='pending_admin', trx_id=?, img_hash=? WHERE id=?", (chk["trx_id"], h, oid)); c.commit(); c.close()
+    context.user_data["state"]=None
+    kb=InlineKeyboardMarkup([[InlineKeyboardButton("✅ تأكيد", callback_data=f"admin_approve:{oid}"), InlineKeyboardButton("❌ رفض", callback_data=f"admin_reject:{oid}")]])
+    try: await context.bot.send_photo(ADMIN_ID, msg.photo[-1].file_id, caption=f"🧾 طلب جديد {oid}\n@{msg.from_user.username}\nالمبلغ: {chk['paid']} ج\nرقم العملية: {chk['trx_id']}", reply_markup=kb)
+    except: pass
+    await msg.reply_text(f"✅ *الاشعار مطابق!*\nالمبلغ: {chk['paid']} ج\nرقم العملية: {chk['trx_id']}\n\nرسلناه للادمن للتأكيد النهائي، وحنبلغك ✅", parse_mode="Markdown")
 
-async def get_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        if not update.message or not update.message.photo:
-            await update.message.reply_text("⚠️ دي ما صورة، رسل صورة الاشعار 📸"); return GET_RECEIPT
-        uid=update.effective_user.id; username=update.effective_user.username or ""; data=context.user_data; expected=data.get("expected",0); service=data.get("service_name","خدمة"); details=data.get("details","") or "ما كتب تفاصيل"
-        status_msg=await update.message.reply_text("⏳ جاري التأكد من الاشعار... انتظر ثواني 🔍")
-        try:
-            photo=update.message.photo[-1]; file=await photo.get_file(); image_bytes=await file.download_as_bytearray()
-        except:
-            await status_msg.edit_text("❌ ما قدرت انزل الصورة، حاول تاني 📸"); return GET_RECEIPT
-        ocr=ocr_image(bytes(image_bytes))
-        if ocr.get("error") or len(ocr.get("raw","").strip())<5:
-            # ما بنقول شبكة ضعيفة تاني - بنرسل للادمن طوالي
-            oid=save_order(uid, username, data.get("name",""), data.get("phone",""), service, expected, 0, "", photo.file_id, details)
-            await status_msg.edit_text("✅ تم استلام اشعارك!\n⏳ الاشعار واضح لكن الفحص التلقائي ما قراه، رسلتو للادمن يراجعو يدوي وانتظر التأكيد 🙏")
-            await send_to_admin(context, oid, uid, username, data, service, expected, 0, 0, "OCR ما قرا - الصورة واضحة لكن الفحص فشل - مراجعة يدوية", photo.file_id, "OCR failed", details)
-            context.user_data.clear(); return ConversationHandler.END
-        chk=check_receipt(ocr["raw"], expected)
-        if chk["trx_id"] and is_trx_used(chk["trx_id"]):
-            await status_msg.edit_text("❌ الاشعار ده اتستخدم قبل كده! 🚫"); context.user_data.clear(); return ConversationHandler.END
-        if not chk["date_ok"]:
-            await status_msg.edit_text(f"❌ التاريخ غلط!\n📅 لازم الاشعار يكون بتاع اليوم او امس\n🔍 اللقيتو: {chk['found_date'] or 'ما اتقرا'}\n\nرسل اشعار جديد 📸"); return GET_RECEIPT
-        if not chk["name_ok"] and not chk["account_ok"]:
-            await status_msg.edit_text(f"❌ الاشعار ده ما محول لحسابك!\n👤 المفروض يكون محول لـ:\n{OUR_NAME}\n{OUR_ACCOUNT_DISPLAY}\n\nالاشعار ده محول لزول تاني، راجع ورسل الصح 📸"); return GET_RECEIPT
-        if chk["is_suspicious"]:
-            oid=save_order(uid, username, data.get("name",""), data.get("phone",""), service, expected, chk["paid"], chk["trx_id"], photo.file_id, details)
-            await status_msg.edit_text("✅ تم استلام اشعارك!\n⏳ فيهو حاجات ناقصة، رسلتو للادمن يراجعو يدوي 🔍")
-            await send_to_admin(context, oid, uid, username, data, service, expected, chk["paid"], chk["diff"], f"⚠️ مشكوك فيهو - ناقص: {', '.join(chk['missing_format'])}", photo.file_id, ocr["raw"], details)
-            context.user_data.clear(); return ConversationHandler.END
-        if not chk["amount_ok"]:
-            await status_msg.edit_text(f"❌ المبلغ ما مطابق!\n💰 المطلوب: {expected:,} جنيه\n💵 اللي في الاشعار: {chk['paid']:,} جنيه\n📉 الفرق: {chk['diff']:,} جنيه\n\nحول المبلغ الصح وارسل اشعار جديد 📸"); return GET_RECEIPT
-        oid=save_order(uid, username, data.get("name",""), data.get("phone",""), service, expected, chk["paid"], chk["trx_id"], photo.file_id, details)
-        note=f"\n⚠️ فرق {chk['diff']:,} جنيه" if chk["diff"]!=0 else ""
-        await status_msg.edit_text(f"✅ الاشعار مطابق لحسابك والتاريخ صح!\n🛠 {service}\n💰 {chk['paid']:,} جنيه{note}\n📅 {chk['found_date']}\n⏳ رسلتو للادمن للمراجعة النهائية 🙏")
-        await send_to_admin(context, oid, uid, username, data, service, expected, chk["paid"], chk["diff"], f"✅ فحص اولي سليم - {chk['found_date']} - بانتظار تأكيدك", photo.file_id, ocr["raw"], details)
-        context.user_data.clear(); return ConversationHandler.END
-    except Exception as e:
-        logger.error(f"CRITICAL receipt: {e}\n{traceback.format_exc()}")
-        try: await update.message.reply_text("⚠️ حصل خطأ، رسل الاشعار تاني 🙏")
-        except: pass
-        return GET_RECEIPT
-
-async def send_to_admin(context, oid, uid, username, data, service, expected, paid, diff, reason, photo_id, ocr_raw, details):
-    if not ADMIN_ID: return
-    caption=(f"🔔 طلب #{oid}\n📌 {reason}\n\n👤 {data.get('name')}\n📱 {data.get('phone')}\n🆔 @{username} - {uid}\n🛠 {service}\n💰 المطلوب: {expected:,} - المدفوع: {paid:,} - الفرق: {diff:,}\n\n📝 المواصفات:\n{details}\n\n📄 النص المقروء:\n{ocr_raw[:300]}")
-    kb=InlineKeyboardMarkup([[InlineKeyboardButton("✅ تأكيد الدفع", callback_data=f"approve_{oid}")],[InlineKeyboardButton("❌ رفض", callback_data=f"reject_{oid}")]])
-    try: await context.bot.send_photo(chat_id=ADMIN_ID, photo=photo_id, caption=caption, reply_markup=kb)
-    except Exception as e: logger.error(e)
-async def admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; await q.answer(); action, oid_str=q.data.split("_"); oid=int(oid_str); order=get_order(oid)
-    if not order: await q.edit_message_caption("⚠️ الطلب ما موجود"); return
-    _, user_id, username, name, phone, service, expected, paid, trx_id, status, photo_id, details, created_at = order if len(order)==13 else (*order, "")
-    if status!="pending": await q.edit_message_caption(f"⚠️ اتعالج: {status}"); return
-    if action=="approve":
-        update_order_status(oid,"approved"); await q.edit_message_caption(f"✅ تم تأكيد #{oid}\n👤 {name} - {service} - {paid:,} ج")
-        try: await context.bot.send_message(chat_id=user_id, text=f"🎉 تم تأكيد دفعك ✅\n🛠 {service}\n💰 {paid:,} جنيه\nح نبدا في طلبك وح نتواصل معاك في {phone} 🙏")
-        except: pass
-    else:
-        update_order_status(oid,"rejected"); await q.edit_message_caption(f"❌ تم رفض #{oid}")
-        try: await context.bot.send_message(chat_id=user_id, text=f"❌ تم رفض اشعارك: {service}")
-        except: pass
-async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id!=ADMIN_ID: await update.message.reply_text("⛔ ما الادمن"); return
-    rows=get_pending()
-    if not rows: await update.message.reply_text("✅ ما في طلبات معلقة"); return
-    await update.message.reply_text("📋 المعلقة:\n\n"+"\n".join([f"#{r[0]} - {r[3]} - {r[5]} - {r[7]:,} ج" for r in rows]))
-async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id!=ADMIN_ID: await update.message.reply_text("⛔ ما الادمن"); return
-    total, ac, asum, pend=get_stats(); await update.message.reply_text(f"📊 اليوم:\n📦 {total}\n✅ {ac}\n💰 {asum:,} ج\n⏳ {pend}")
+async def on_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("😂 ملصق جميل! تحب تطلب شنو؟", reply_markup=main_kb())
+async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🎤 سمعنا فويسك، حنحولو للادمن ويرد عليك ✅")
+    try: await context.bot.send_message(ADMIN_ID, f"🎤 فويس من @{update.message.from_user.username}")
+    except: pass
 
 def main():
-    if not BOT_TOKEN: print("❌ BOT_TOKEN ناقص"); return
-    app=Application.builder().token(BOT_TOKEN).build()
-    conv=ConversationHandler(
-        entry_points=[CommandHandler("start", start)],
-        states={
-            CHOOSE_CAT: [CallbackQueryHandler(choose_cat)],
-            CHOOSE_SERVICE: [CallbackQueryHandler(choose_service)],
-            GET_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_phone)],
-            GET_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_name)],
-            # هنا الاصلاح: هاندلر واحد يقبل كل شي، وما في fallback يخطف الرسائل
-            GET_DETAILS: [MessageHandler(filters.ALL & ~filters.COMMAND, get_details)],
-            GET_RECEIPT: [MessageHandler(filters.PHOTO, get_receipt), MessageHandler(filters.TEXT & ~filters.COMMAND, get_receipt)],
-        },
-        fallbacks=[CommandHandler("cancel", cancel), CallbackQueryHandler(cancel, pattern="^cancel$")],
-        allow_reentry=True,
-    )
-    app.add_handler(conv)
-    app.add_handler(CallbackQueryHandler(admin_action, pattern="^(approve|reject)_\\d+$"))
-    app.add_handler(CommandHandler("orders", orders_cmd)); app.add_handler(CommandHandler("stats", stats_cmd))
-    # شلت fallback نهائيا عشان ما يقول ما فهمت تاني
-    print("🤖 Bot started..."); app.run_polling()
+    app=ApplicationBuilder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start)); app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("prices", prices_cmd)); app.add_handler(CommandHandler("myorders", myorders))
+    app.add_handler(CommandHandler("track", track_cmd)); app.add_handler(CommandHandler("contact", contact_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd)); app.add_handler(CommandHandler("works", works_cmd))
+    app.add_handler(CommandHandler("reviews", reviews_cmd)); app.add_handler(CommandHandler("dashboard", dashboard_cmd))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd)); app.add_handler(CommandHandler("deliver", deliver_cmd))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.Sticker.ALL, on_sticker))
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
+    print("Bot running..."); app.run_polling()
+
 if __name__=="__main__": main()
