@@ -1,9 +1,9 @@
 import os, re, logging, requests
 from datetime import datetime, date
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
-TOKEN = os.environ.get("BOT_TOKEN", "ضع_التوكن_هنا")
+TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID = 2127744940
 BANKAK_NUMBER = "0900623733"
 BANKAK_NAME = "عبدالله ادم محمد سليمان"
@@ -21,7 +21,6 @@ user_data = {}
 orders = {}
 
 def normalize_arabic(text):
-    # توحيد الحروف عشان المقارنة تكون صح
     text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
     text = text.replace("ة", "ه").replace("ى", "ي")
     text = text.replace("عبد الله", "عبدالله")
@@ -41,9 +40,8 @@ def read_bankak_receipt(image_path):
         if data.get("ParsedResults"):
             text = data["ParsedResults"][0].get("ParsedText", "")
     except Exception as e:
-        return {"error": str(e), "raw": "", "amount": 0, "date_str": "", "trx_id": "غير واضح", "receiver_name": ""}
+        return {"error": str(e), "raw": "", "amount": 0, "date_str": "", "trx_id": "غير واضح"}
 
-    # المبلغ - بنشيل اكبر رقم
     amounts = re.findall(r'(\d[\d,]*\.?\d*)', text)
     amounts_clean = []
     for a in amounts:
@@ -51,7 +49,8 @@ def read_bankak_receipt(image_path):
             v = float(a.replace(",", ""))
             if 100 <= v <= 1000000:
                 amounts_clean.append(v)
-        except: pass
+        except:
+            pass
     amount = max(amounts_clean) if amounts_clean else 0
 
     date_match = re.search(r'(\d{4}[-/]\d{1,2}[-/]\d{1,2})|(\d{1,2}[-/]\d{1,2}[-/]\d{4})|(\d{2}-[A-Za-z]{3}-\d{4})', text)
@@ -67,45 +66,28 @@ def check_receipt_strict(ocr, expected_price):
     amount = ocr.get("amount", 0)
     today = date.today()
 
-    # 1. فحص الاسم - لازم يكون عبدالله ادم محمد سليمان
-    # بنفتش على كل جزء من الاسم
-    has_abdullah = "عبدالله" in norm or "عبد الله" in text
+    has_abdullah = "عبدالله" in norm
     has_adam = "ادم" in norm
     has_mohamed = "محمد" in norm
     has_suleiman = "سليمان" in norm
-
-    # لو لقى اسم تاني معروف زي الصادق احمد النور، نرفض
     name_ok = has_abdullah and has_adam and has_mohamed and has_suleiman
 
-    # 2. فحص المبلغ
     diff = amount - expected_price
 
-    # 3. فحص التاريخ - لازم يكون اليوم
     today_str1 = today.strftime("%Y-%m-%d")
     today_str2 = today.strftime("%d/%m/%Y")
-    # بنكك بيكتب التاريخ زي 03-Dec-2026
     today_str3 = today.strftime("%d-%b-%Y")
-    date_ok = True
     date_msg = ""
     if ocr.get("date_str"):
         ds = ocr["date_str"]
-        if today_str1 not in ds and today_str2 not in ds and today_str3 not in ds and "03-Dec" not in ds and today.strftime("%d") not in ds:
-            # ما بنتشدد شديد في التاريخ لو الاسم والمبلغ صح، بس بننبه
+        if today_str1 not in ds and today_str2 not in ds and today_str3 not in ds:
             date_msg = f"⚠️ تاريخ الاشعار: {ds} - تأكد انو حق اليوم"
         else:
             date_msg = f"✅ التاريخ: {ds}"
     else:
         date_msg = "⚠️ ما قدرت اقرا التاريخ"
 
-    return {
-        "name_ok": name_ok,
-        "has_parts": (has_abdullah, has_adam, has_mohamed, has_suleiman),
-        "amount": amount,
-        "expected": expected_price,
-        "diff": diff,
-        "date_msg": date_msg,
-        "date_str": ocr.get("date_str", "")
-    }
+    return {"name_ok": name_ok, "amount": amount, "expected": expected_price, "diff": diff, "date_msg": date_msg, "date_str": ocr.get("date_str", "")}
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
@@ -135,7 +117,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         try:
             await context.bot.send_message(chat_id=order["user_id"], text=f"✅ تم تأكيد دفعك يا {order['name']}!\nخدمتك: {order['service']}\nالمبلغ: {order['amount']:,.0f} جنيه\nح نبدا في شغلك هسي ✨")
-        except: pass
+        except:
+            pass
         await query.message.reply_text(f"✅ تم تأكيد الطلب {order_id}")
         return
     if data.startswith("reject_"):
@@ -146,7 +129,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         try:
             await context.bot.send_message(chat_id=order["user_id"], text=f"❌ للاسف اشعارك ما اتأكد يا {order['name']}.\nراجع الاشعار ورسلو تاني، أو تواصل مع الادمن: 0900623733")
-        except: pass
+        except:
+            pass
         await query.message.reply_text(f"❌ تم رفض الطلب {order_id}")
         return
 
@@ -191,39 +175,33 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ocr = read_bankak_receipt(path)
     chk = check_receipt_strict(ocr, expected)
 
-    # ===== الرفض التلقائي =====
-    # 1. الاسم غلط
     if not chk["name_ok"]:
         await update.message.reply_text(
             f"❌ الاشعار ده مرفوض!\n\n"
             f"السبب: الاسم في الاشعار ما مطابق\n"
-            f"المطلوب: {BANKAK_NAME}\n"
-            f"اللقيناهو في الاشعار: {ocr.get('raw','')[:300]}\n\n"
+            f"المطلوب: {BANKAK_NAME}\n\n"
             f"لازم تحول لـ {BANKAK_NAME} فقط، ورسل اشعار جديد"
         )
-        # ننبه الادمن انو في محاولة باسم غلط
         try:
             await context.bot.send_message(chat_id=ADMIN_ID, text=f"⚠️ محاولة اشعار باسم غلط!\n👤 الزبون: {data['name']} - {data['phone']}\n🛠 الخدمة: {service}\n💰 المبلغ المقروء: {chk['amount']:,.0f} | المطلوب: {expected:,}\n📄 النص: {ocr.get('raw','')[:400]}")
-        except: pass
+        except:
+            pass
         return
 
-    # 2. المبلغ ما اتقرا
     if chk["amount"] == 0:
         await update.message.reply_text("❌ ما قدرت اقرا المبلغ من الصورة، رسل صورة أوضح يكون المبلغ ظاهر فيها")
         return
 
-    # 3. المبلغ زيادة
     if chk["diff"] > 0:
         await update.message.reply_text(
             f"➕ حولت زيادة!\n\n"
             f"المطلوب: {expected:,} جنيه\n"
             f"الحولتو: {chk['amount']:,.0f} جنيه\n"
             f"الزيادة: {chk['diff']:,.0f} جنيه\n\n"
-            f"حول المبلغ بالضبط {expected:,} ورسل اشعار جديد، أو كلم الادمن لو داير نحسب الزيادة ليك"
+            f"حول المبلغ بالضبط {expected:,} ورسل اشعار جديد"
         )
         return
 
-    # 4. المبلغ ناقص
     if chk["diff"] < 0:
         await update.message.reply_text(
             f"❌ المبلغ ناقص!\n\n"
@@ -234,7 +212,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # 5. كلو صح ✅
     order_id = f"{uid}_{datetime.now().strftime('%H%M%S')}"
     orders[order_id] = {"user_id": uid, "name": data["name"], "phone": data["phone"], "service": service, "details": data["details"], "amount": chk["amount"], "expected": expected, "diff": 0, "trx": ocr.get("trx_id")}
 
@@ -273,7 +250,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_data[uid] = {"step": "done"}
 
 def main():
-    app = ApplicationBuilder().token(TOKEN).build()
+    if not TOKEN:
+        print("ERROR: BOT_TOKEN is missing in Environment Variables")
+        return
+    app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
