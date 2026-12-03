@@ -1,4 +1,5 @@
-import os, logging, warnings
+import os, logging, warnings, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 warnings.filterwarnings("ignore")
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters, ConversationHandler
@@ -20,69 +21,145 @@ PRICES = {
 
 def main_keyboard():
     return ReplyKeyboardMarkup([
-        [KeyboardButton("📄 داير CV"), KeyboardButton("📚 داير بحث")],
-        [KeyboardButton("🎬 داير سكربت"), KeyboardButton("🎨 تصميم")],
-        [KeyboardButton("💰 الأسعار"), KeyboardButton("📦 تتبع طلبي")],
-        [KeyboardButton("⭐ عروض اليوم"), KeyboardButton("👨‍💼 كلم المدير")],
+        [KeyboardButton("📄 CV احترافي"), KeyboardButton("📚 بحث جامعي")],
+        [KeyboardButton("🎬 سكربت فيديو"), KeyboardButton("💬 واتساب")],
+        [KeyboardButton("ℹ️ عن الخدمة")],
     ], resize_keyboard=True)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    name = update.effective_user.first_name
+    context.user_data.clear()
     await update.message.reply_text(
-        f"أهلاً بيك يا {name} 🔥🔥\n\nنورتنا في *خدمة برو - Khidma Pro* 🇸🇩\nأسرع خدمة في السودان للطلاب وأصحاب المشاريع\n\n🏆 *ليه الناس بتختارنا؟*\n✅ شغل احترافي 100%\n✅ تسليم سريع\n✅ دفع ساهل: بنكك - {BANK_ACCOUNT} باسم {BANK_NAME}\n✅ تعديل مجاني لو ما عجبك\n\n👇 *اختار من تحت داير شنو:*",
-        parse_mode="Markdown", reply_markup=main_keyboard())
+        "أهلاً بيك في *خدمة* ✨\nاكتب لي عايز شنو بالعربي، أو اختار من الأزرار تحت 👇\nمثال: عايز بحث، عايز CV",
+        reply_markup=main_keyboard(), parse_mode="Markdown"
+    )
+    return ConversationHandler.END
 
-async def smart_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.lower().strip()
-    name = update.effective_user.first_name
-    if text in ["سلام", "السلام عليكم", "هاي", "هلا", "مرحبا", "hi", "hello", "السلام"]:
-        await update.message.reply_text(f"وعليكم السلام يا {name} 😍 نورتنا والله!\n\nداير شنو الليلة؟ CV ولا بحث ولا سكربت؟ اختار من الأزرار تحت 👇", reply_markup=main_keyboard()); return
-    if any(w in text for w in ["شكرا", "تسلم", "ممتاز", "رهيب", "ظابط"]):
-        await update.message.reply_text(f"العفو يا {name} ❤️ ده واجبنا", reply_markup=main_keyboard()); return
-    if "سعر" in text or "كم" in text or "💰" in text:
-        await update.message.reply_text("💰 *قائمة الأسعار:*\n\n📄 CV: 10,000 ج\n📚 بحث: من 15,000 ج\n🎬 سكربت: من 8,000 ج\n🎨 تصميم: 5,000 ج\n🌍 ترجمة: 3,000 ج / صفحة\n📊 عرض تقديمي: 12,000 ج\n\n🔥 *عرض اليوم: اطلب CV + بحث وخصم 20%!*", parse_mode="Markdown", reply_markup=main_keyboard()); return
-    if "عرض" in text or "تخفيض" in text or "خصم" in text or "⭐" in text:
-        await update.message.reply_text("⭐ *عروض اليوم:*\n\n🔥 1- اطلب 2 CV والتالت مجاناً\n🔥 2- بحث + PowerPoint مجاناً\n🔥 3- أول طلب خصم 10% - كود: `NEW10`", parse_mode="Markdown", reply_markup=main_keyboard()); return
-    if "تتبع" in text or "طلبي" in text:
-        await update.message.reply_text(f"📦 *تتبع طلبك:*\n\nاكتب رقم الطلب حقك، أو راسلنا واتساب: {WHATSAPP}", reply_markup=main_keyboard()); return
-    if "مدير" in text or "انسان" in text or "بشر" in text or "زول" in text or "👨‍💼" in text:
-        await update.message.reply_text(f"👨‍💼 *تمام، حولتك للمدير*\n\nاكتب مشكلتك هنا، أو واتساب: {WHATSAPP}\n⏰ من 8 صباحاً لـ 11 مساءً", reply_markup=main_keyboard()); return
-    if "cv" in text or "سي في" in text or "سيرة" in text or "📄" in text:
-        await update.message.reply_text(PRICES["cv"], parse_mode="Markdown")
-        await update.message.reply_text("تمام يا بطل! 👌\n\n*اسمك الكامل شنو؟* اكتبو زي ما داير يظهر في الـ CV\n\nلو داير تطلب رسمي اكتب /order", parse_mode="Markdown"); return
-    if "بحث" in text or "📚" in text:
-        await update.message.reply_text(PRICES["بحث"], parse_mode="Markdown")
-        await update.message.reply_text("ممتاز! 📚\n\n*عنوان البحث شنو؟ وجامعتك شنو؟*", parse_mode="Markdown"); return
-    if "سكربت" in text or "فيديو" in text or "🎬" in text:
-        await update.message.reply_text(PRICES["سكربت"], parse_mode="Markdown")
-        await update.message.reply_text("فكرة رهيبة! 🎬\n\n*الفيديو عن شنو؟ ولأي منصة؟*", parse_mode="Markdown"); return
-    await update.message.reply_text(f"تمام يا {name} 👌\n\nاختار من الأزرار تحت:\n📄 داير CV\n📚 داير بحث\n🎬 داير سكربت", reply_markup=main_keyboard())
+async def show_service(update: Update, context: ContextTypes.DEFAULT_TYPE, key):
+    text = PRICES[key]
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ اطلب الخدمة دي", callback_data=f"order_{key}")],
+        [InlineKeyboardButton("🔙 رجوع", callback_data="back")],
+    ])
+    if update.callback_query:
+        await update.callback_query.answer()
+        try:
+            await update.callback_query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown")
+        except:
+            await update.callback_query.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+    else:
+        await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
 
-async def order_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🔥 *يلا نبدأ طلبك!*\n\nاسمك الكامل شنو؟", parse_mode="Markdown"); return NAME
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    data = q.data
+    if data == "back":
+        await q.answer()
+        await q.edit_message_text("اختار من القائمة تحت 👇")
+        return ConversationHandler.END
+    if data.startswith("order_"):
+        key = data.replace("order_", "")
+        context.user_data["service"] = key
+        await q.answer()
+        await q.edit_message_text("تمام! اكتب اسمك الكامل 👇")
+        return NAME
+    return ConversationHandler.END
+
 async def get_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["name"] = update.message.text
-    await update.message.reply_text(f"تشرفنا يا {update.message.text} ❤️\n\nرقم الواتساب حقك شنو؟"); return PHONE
+    await update.message.reply_text("تمام يا " + update.message.text + "، رقم تلفونك / واتساب 👇")
+    return PHONE
+
 async def get_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["phone"] = update.message.text
-    await update.message.reply_text("ممتاز 👌\n\nاشرح لي طلبك بالتفصيل:"); return SERVICE_DETAILS
+    await update.message.reply_text("ممتاز! هسي اكتب تفاصيل طلبك بالكامل 👇\nمثال: بحث عن طرق البحث في المعاجم، جامعة النيل الابيض")
+    return SERVICE_DETAILS
+
 async def get_details(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["details"] = update.message.text
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("💳 بنكك - Bankak", callback_data="pay_bankak")],[InlineKeyboardButton("⚡ فوري - Fawry", callback_data="pay_fawry")],[InlineKeyboardButton("💵 كاش عند الاستلام", callback_data="pay_cash")]])
-    await update.message.reply_text("آخر خطوة! 💳\n\nحتدفع كيف؟", reply_markup=keyboard); return PAYMENT
-async def payment_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query; await query.answer(); method = query.data
-    pay_text = {"pay_bankak": f"💳 بنكك\nرقم الحساب: {BANK_ACCOUNT}\nالاسم: {BANK_NAME}\nرسل الأشعار هنا أو واتساب {WHATSAPP}","pay_fawry": f"⚡ فوري\nرقم: {WHATSAPP}","pay_cash": "💵 كاش عند الاستلام"}[method]
-    data = context.user_data
-    await query.edit_message_text(f"🎉 *تم استلام طلبك يا {data.get('name')}!*\n\n{pay_text}\n\n📦 رقم طلبك: #KH"+str(update.effective_user.id)[-4:]+"\n⏰ حنبدأ طوالي.", parse_mode="Markdown")
+    service = context.user_data.get("service", "")
+    price_text = PRICES.get(service, "")
+    await update.message.reply_text(
+        f"فهمت عليك ✅\n{price_text}\n\n💳 *طريقة الدفع:*\nبنكك: {BANK_ACCOUNT}\nالاسم: {BANK_NAME}\n\nبعد تحول، رسل صورة الإشعار هنا 👇",
+        parse_mode="Markdown"
+    )
+    return PAYMENT
+
+async def get_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    u = context.user_data
+    msg = f"🔔 *طلب جديد!*\n\n👤 الاسم: {u.get('name','')}\n📞 تلفون: {u.get('phone','')}\n🛠 الخدمة: {u.get('service','')}\n📝 التفاصيل: {u.get('details','')}"
+    try:
+        if update.message.photo:
+            await context.bot.send_photo(chat_id=ADMIN_ID, photo=update.message.photo[-1].file_id, caption=msg, parse_mode="Markdown")
+        else:
+            await context.bot.send_message(chat_id=ADMIN_ID, text=msg + f"\n\n📎 رسالة: {update.message.text}", parse_mode="Markdown")
+    except Exception as e:
+        logging.error(e)
+    await update.message.reply_text("✅ *تم استلام طلبك!* حنتواصل معاك في أقرب وقت ❤️", reply_markup=main_keyboard(), parse_mode="Markdown")
+    context.user_data.clear()
     return ConversationHandler.END
+
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("تمام، لغينا الطلب. اكتب /start", reply_markup=main_keyboard()); return ConversationHandler.END
-async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    print(f"خطأ: {context.error}")
-def main():
+    context.user_data.clear()
+    await update.message.reply_text("تم الإلغاء، اختار من القائمة 👇", reply_markup=main_keyboard())
+    return ConversationHandler.END
+
+# ده البيفهم كلامك الحر
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    t = (update.message.text or "").strip()
+    low = t.lower()
+    # لو هو جوه محادثة طلب، ما تقاطعو
+    if context.user_data.get("service") and "name" not in context.user_data:
+        return
+    if "بحث" in t or "بحث" in low or "بحث جامعي" in t:
+        await show_service(update, context, "بحث")
+        return
+    if "cv" in low or "سي في" in t or "سيرة" in t:
+        await show_service(update, context, "cv")
+        return
+    if "سكربت" in t or "فيديو" in t or "اعلان" in t:
+        await show_service(update, context, "سكربت")
+        return
+    if t == "📄 CV احترافي":
+        await show_service(update, context, "cv"); return
+    if t == "📚 بحث جامعي":
+        await show_service(update, context, "بحث"); return
+    if t == "🎬 سكربت فيديو":
+        await show_service(update, context, "سكربت"); return
+    if t == "💬 واتساب":
+        await update.message.reply_text(f"راسلنا واتساب: {WHATSAPP}"); return
+    if t == "ℹ️ عن الخدمة":
+        await update.message.reply_text("خدمة - بنعمل ليك CV وبحوث وسكربتات بجودة عالية وبأسعار مناسبة."); return
+    # أي كلام تاني ما مفهوم
+    await update.message.reply_text(
+        f"فهمتك بتقول: {t} 🙂\n\nعايز شنو بالضبط؟\nاكتب: عايز بحث / عايز CV / عايز سكربت\nأو دوس على زر من تحت 👇",
+        reply_markup=main_keyboard()
+    )
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"Bot is running")
+    def log_message(self, *args): pass
+
+def run_server():
+    port = int(os.getenv("PORT", 10000))
+    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+if __name__ == "__main__":
+    threading.Thread(target=run_server, daemon=True).start()
+    conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(button_handler)],
+        states={
+            NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_name)],
+            PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_phone)],
+            SERVICE_DETAILS: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_details)],
+            PAYMENT: [MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), get_payment)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        allow_reentry=True,
+    )
     app = ApplicationBuilder().token(TOKEN).build()
-    conv = ConversationHandler(entry_points=[CommandHandler("order", order_start)], states={NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_name)], PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_phone)], SERVICE_DETAILS: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_details)], PAYMENT: [CallbackQueryHandler(payment_callback)]}, fallbacks=[CommandHandler("cancel", cancel)], per_message=False)
-    app.add_handler(CommandHandler("start", start)); app.add_handler(conv); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, smart_reply)); app.add_error_handler(error_handler)
-    print("البوت شغال..."); app.run_polling(drop_pending_updates=True)
-if __name__ == "__main__": main()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(conv)  # المحادثة أولاً
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))  # الكلام الحر بعدها
+    print("البوت شغال...")
+    app.run_polling()
