@@ -1,5 +1,5 @@
-# KHIDMA V4 - خوارزمية حقيقية - بدون تكرار - ازرار ادمن شغالة
-import os, sqlite3, logging, re
+# KHIDMA V4 FINAL - مجاني - Web Service - سيرفر وهمي + ازرار ادمن شغالة
+import os, sqlite3, logging, re, threading, http.server
 from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
@@ -11,6 +11,16 @@ SHOP = "KHIDMA | خدمة"
 OUR_NAME = "عبدالله ادم محمد سليمان"
 OUR_ACCOUNT = "9879847"
 WA = "https://api.whatsapp.com/send?phone=249900623733&text=اهلا%20KHIDMA"
+
+# سيرفر وهمي عشان Render المجاني ما يقول No open ports
+def keep_alive():
+    try:
+        port = int(os.getenv("PORT", 10000))
+        print(f"السيرفر شغال على البورت {port}")
+        http.server.ThreadingHTTPServer(("0.0.0.0", port), http.server.SimpleHTTPRequestHandler).serve_forever()
+    except Exception as e:
+        print(f"خطأ السيرفر: {e}")
+threading.Thread(target=keep_alive, daemon=True).start()
 
 SERVICES = {
  "cv": {"name":"سيرة ذاتية احترافية","price":10000,"q":"مجالك شنو؟ وخبرتك كم سنة؟"},
@@ -31,7 +41,6 @@ def get_order(oid):
     c=db(); cur=c.cursor(); cur.execute("SELECT * FROM orders WHERE id=?",(oid,)); r=cur.fetchone(); c.close(); return r
 
 def order_card(o):
-    # o: 0 id,1 uid,2 user,3 name,4 svc,5 price,6 details,7 receipt_name,8 trx,9 photo,10 status,11 reason,12 created
     s=SERVICES.get(o[4],{"name":o[4],"price":o[5]})
     st={"pending":"قيد المراجعة","approved":"تم القبول","done":"تم التنفيذ","rejected":"تم الرفض","cancelled":"تم الالغاء"}.get(o[10],o[10])
     return (f"طلب جديد ORD-{o[0]}\n"
@@ -72,7 +81,6 @@ def reject_kb(oid):
     ])
 
 async def safe_edit(q, text, kb=None):
-    # اصلاح ازرار الادمن: لو الرسالة صورة نعدل الكابشن، لو نص نعدل النص
     try:
         if q.message.photo:
             await q.edit_message_caption(caption=text, reply_markup=kb)
@@ -178,16 +186,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step=="trx": context.user_data["trx_id"]=txt; context.user_data["step"]="receipt_name"; await update.message.reply_text("اكتب الاسم المكتوب في الاشعار:"); return
     if step=="receipt_name":
         context.user_data["receipt_name"]=txt
-        # حفظ الطلب - هنا التحقق الحقيقي
         c=db(); cur=c.cursor()
-        # تحقق رقم العملية مكرر؟
         cur.execute("SELECT id FROM orders WHERE trx_id=? AND trx_id!=''",(context.user_data["trx_id"],)); dup_trx=cur.fetchone()
         if dup_trx: c.close(); await update.message.reply_text(f"رقم العملية ده اتستخدم قبل كده في ORD-{dup_trx[0]}"); return
-        cur.execute("INSERT INTO orders(user_id,username,fullname,service,price,details,receipt_name,trx_id,photo_id,status,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        cur.execute("INSERT INTO orders(user_id,username,fullname,service,price,details,receipt_name,trx_id,photo_id,status,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (u.id,u.username or "",context.user_data["fullname"],context.user_data["service"],SERVICES[context.user_data["service"]]["price"],context.user_data["details"],context.user_data["receipt_name"],context.user_data["trx_id"],context.user_data["photo_id"],"pending",datetime.now().strftime("%Y-%m-%d %H:%M")))
         oid=cur.lastrowid; c.commit(); c.close(); context.user_data.clear()
         await update.message.reply_text(f"تم استلام طلبك ORD-{oid}\nقيد المراجعة - حنرد عليك قريب", reply_markup=main_kb())
-        # ارسال للادمن مع حماية
         o=get_order(oid)
         try: await context.bot.send_photo(ADMIN_ID, o[9], caption=order_card(o), reply_markup=admin_kb(oid))
         except Exception as e: await context.bot.send_message(ADMIN_ID, order_card(o), reply_markup=admin_kb(oid))
@@ -211,6 +216,6 @@ def main():
     app.add_handler(CallbackQueryHandler(on_cb_admin, pattern="^(approve_|reject_|rej_|reject_custom_|cancel_|done_|reply_|admin_)"))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    print("البوت شغال V4"); app.run_polling()
+    print("البوت شغال V4 FINAL"); app.run_polling()
 
 if __name__=="__main__": main()
