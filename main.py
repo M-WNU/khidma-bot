@@ -2386,17 +2386,15 @@ async def on_message(update, context):
         await msg.reply_text("📸 الصورة وصلت، لكن ما في طلب شغال حالياً.", reply_markup=main_kb(u.id))
         return
     txt = (msg.text or "").strip()
-    if not async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    context.user_data["state"] = None
-    await update.message.reply_text("أهلاً بيك في البوت 👋\nاختار من القايمة:", reply_markup=main_kb)
-
-        return
     if is_admin(u.id) and ud.get("astate"):
         await admin_text(update, context, txt)
         return
     await user_text(update, context, txt)
 # ════════════════════════ التشغيل ════════════════════════
+async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    context.user_data["state"] = None
+    await update.message.reply_text("أهلاً بيك في البوت 👋\nاختار من القايمة:", reply_markup=main_kb)
 def main():
     init_db()
     app = Application.builder().token(TOKEN).build()
