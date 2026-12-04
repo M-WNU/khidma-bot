@@ -32,7 +32,7 @@ from telegram import (
     Update, BotCommand, BotCommandScopeChat, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,
 )
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Conflict, TelegramError
 from telegram.ext import (
     ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
     CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters,
@@ -2363,7 +2363,6 @@ async def user_text(update, context, txt):
         await msg.reply_text("📸 ارسل لقطة الاشعار كصورة، او اضغط تأكيد اذا خلصت.", reply_markup=abort_kb())
         return True
 
-    # بحث سريع باسم الخدمة
     q_low = txt.strip().lower()
     if len(q_low) >= 2:
         matches = [p for p in PRODUCTS.values() if q_low in p["name"].lower() or q_low in p["desc"].lower()]
@@ -2449,6 +2448,13 @@ async def on_message(update, context):
     await user_text(update, context, txt)
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    if isinstance(context.error, Conflict):
+        log.warning("Polling conflict detected (another instance may be stopping): %s", context.error)
+        return
+    log.warning("Unhandled bot error: %s", context.error)
+
+
 # ════════════════════════ التشغيل ════════════════════════
 async def post_init(app):
     init_db()
@@ -2487,6 +2493,7 @@ def main():
 
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
+    app.add_error_handler(error_handler)
 
     log.info("KHIDMA bot running ..")
     app.run_polling(drop_pending_updates=True)
