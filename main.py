@@ -38,7 +38,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
-    CommandHandler, ContextTypes, Defaults, MessageHandler, TypeHandler, Filters,
+    CommandHandler, ContextTypes, Defaults, MessageHandler, TypeHandler, filters,
 )
 
 try:
