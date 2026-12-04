@@ -8,6 +8,7 @@ KHIDMA | خدمة  —  V7
 - نسخ احتياطي واسترداد حقيقي (فحص سلامة + نسخة امان قبل الاسترداد + بدون تعطيل البوت)
 - نظام الدعوات والمكافآت يعمل مع الطلبات ومع بيع الحسابات
 - سيرفر HTTP خفيف على PORT لتوافق Web Service المجانية مع فحص المنافذ و UptimeRobot
+- تنسيق HTML موحد لجميع رسائل الادمن والزبون بالكامل
 
 تشغيل:
     pip install -r requirements.txt
@@ -35,10 +36,11 @@ from telegram import (
     Update, BotCommand, BotCommandScopeChat, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,
 )
+from telegram.constants import ParseMode
 from telegram.error import BadRequest, Conflict, TelegramError
 from telegram.ext import (
     ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
-    CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters,
+    CommandHandler, ContextTypes, Defaults, MessageHandler, TypeHandler, filters,
 )
 
 try:
@@ -510,14 +512,14 @@ def check_name(*names):
 async def safe_edit(q, text, kb=None):
     try:
         if q.message.photo:
-            await q.edit_message_caption(caption=text, reply_markup=kb)
+            await q.edit_message_caption(caption=text, reply_markup=kb, parse_mode=ParseMode.HTML)
         else:
-            await q.edit_message_text(text, reply_markup=kb)
+            await q.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
     except BadRequest as ex:
         if "not modified" in str(ex).lower():
             return
         try:
-            await q.message.reply_text(text, reply_markup=kb)
+            await q.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except TelegramError:
             pass
     except TelegramError:
@@ -528,14 +530,14 @@ async def show(update, text, kb=None):
     if update.callback_query:
         await safe_edit(update.callback_query, text, kb)
     else:
-        await update.effective_message.reply_text(text, reply_markup=kb)
+        await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
 
 async def notify(bot, chat_id, text, kb=None):
     if not chat_id:
         return False
     try:
-        await bot.send_message(chat_id, text, reply_markup=kb)
+        await bot.send_message(chat_id, text, reply_markup=kb, parse_mode=ParseMode.HTML)
         return True
     except TelegramError as ex:
         log.warning("notify failed %s: %s", chat_id, ex)
@@ -915,7 +917,11 @@ async def send_receipt_photos(bot, chat_id, o):
         fids = [o["photo_id"]]
     for i, f in enumerate(fids):
         try:
-            await bot.send_photo(chat_id, f, caption=f"🧾 اشعار الدفع - ORD-{o['id']}" if i == 0 else None)
+            await bot.send_photo(
+                chat_id, f,
+                caption=f"🧾 اشعار الدفع - ORD-{o['id']}" if i == 0 else None,
+                parse_mode=ParseMode.HTML,
+            )
         except TelegramError as ex:
             log.warning("send_photo failed: %s", ex)
 
@@ -923,14 +929,14 @@ async def send_receipt_photos(bot, chat_id, o):
 async def send_order(bot, chat_id, o):
     await send_receipt_photos(bot, chat_id, o)
     try:
-        await bot.send_message(chat_id, order_card(o), reply_markup=admin_kb(o))
+        await bot.send_message(chat_id, order_card(o), reply_markup=admin_kb(o), parse_mode=ParseMode.HTML)
     except TelegramError as ex:
         log.error("send_order failed: %s", ex)
 
 
 async def send_sale(bot, chat_id, s):
     try:
-        await bot.send_message(chat_id, sale_card_admin(s), reply_markup=sale_admin_kb(s))
+        await bot.send_message(chat_id, sale_card_admin(s), reply_markup=sale_admin_kb(s), parse_mode=ParseMode.HTML)
     except TelegramError as ex:
         log.error("send_sale failed: %s", ex)
 
@@ -941,9 +947,11 @@ async def alert_admin_photo(bot, u, file_id, reason):
     cap = (f"🚨 <b>محاولة اشعار مرفوضة آليا</b>\n👤 {e(u.full_name)} (@{e(u.username or 'بدون')})\n"
            f"🆔 <code>{u.id}</code>\n⚠️ {e(reason)}")
     try:
-        await bot.send_photo(admin_chat(), file_id, caption=cap,
-                             reply_markup=Kb([[Btn("🚷 حظر", callback_data=f"a:ban:{u.id}"),
-                                               Btn("💬 رد", callback_data=f"a:ru:{u.id}")]]))
+        await bot.send_photo(
+            admin_chat(), file_id, caption=cap, parse_mode=ParseMode.HTML,
+            reply_markup=Kb([[Btn("🚷 حظر", callback_data=f"a:ban:{u.id}"),
+                              Btn("💬 رد", callback_data=f"a:ru:{u.id}")]]),
+        )
     except TelegramError:
         await notify(bot, admin_chat(), cap)
 
@@ -975,18 +983,20 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
     reset(context, u.id)
     if is_admin(u.id):
-        await update.effective_message.reply_text("🛠 <b>وضع الادمن</b> — اختصاراتك جاهزة تحت 👇",
-                                                  reply_markup=admin_reply_kb())
+        await update.effective_message.reply_text(
+            "🛠 <b>وضع الادمن</b> — اختصاراتك جاهزة تحت 👇",
+            reply_markup=admin_reply_kb(), parse_mode=ParseMode.HTML,
+        )
     await show(update, welcome_text(u.first_name or "صديقنا"), main_kb(u.id))
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reset(context, update.effective_user.id)
-    await update.message.reply_text("🚫 تم الالغاء.", reply_markup=main_kb(update.effective_user.id))
+    await update.message.reply_text("🚫 تم الالغاء.", reply_markup=main_kb(update.effective_user.id), parse_mode=ParseMode.HTML)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(HELP_TEXT, reply_markup=back_home_kb())
+    await update.message.reply_text(HELP_TEXT, reply_markup=back_home_kb(), parse_mode=ParseMode.HTML)
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -994,7 +1004,9 @@ async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🆔 ايديك: <code>{u.id}</code>\n"
         f"👑 ادمن: {'نعم ✅' if is_admin(u.id) else 'لا ❌'}\n"
-        f"⚙️ ADMIN_ID الحالي في السيرفر: <code>{ADMIN_ID or 'غير مضبوط'}</code>")
+        f"⚙️ ADMIN_ID الحالي في السيرفر: <code>{ADMIN_ID or 'غير مضبوط'}</code>",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cmd_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1006,12 +1018,15 @@ async def cmd_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except TelegramError:
         pass
     if not ADMIN_SECRET or code != ADMIN_SECRET:
-        await context.bot.send_message(u.id, "⛔ غير مسموح.")
+        await context.bot.send_message(u.id, "⛔ غير مسموح.", parse_mode=ParseMode.HTML)
         return
     _dyn_admins.add(u.id)
     set_setting("admins", ",".join(str(x) for x in sorted(_dyn_admins)))
     await setup_admin_commands(context.bot, u.id)
-    await context.bot.send_message(u.id, "✅ تم تفعيلك كادمن. ارسل /start", reply_markup=admin_reply_kb())
+    await context.bot.send_message(
+        u.id, "✅ تم تفعيلك كادمن. ارسل /start",
+        reply_markup=admin_reply_kb(), parse_mode=ParseMode.HTML,
+    )
 
 
 async def my_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1062,7 +1077,9 @@ def admin_only(fn):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(update.effective_user.id):
             await update.effective_message.reply_text(
-                "⛔ ما عندك صلاحية.\nارسل /myid وتاكد ان ADMIN_ID في السيرفر = ايديك (او استخدم /claim).")
+                "⛔ ما عندك صلاحية.\nارسل /myid وتاكد ان ADMIN_ID في السيرفر = ايديك (او استخدم /claim).",
+                parse_mode=ParseMode.HTML,
+            )
             return
         await fn(update, context)
     return wrapper
@@ -1085,7 +1102,10 @@ async def show_dashboard(update):
 @admin_only
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("astate", None)
-    await update.effective_message.reply_text("🛠 الاختصارات مفعلة 👇", reply_markup=admin_reply_kb())
+    await update.effective_message.reply_text(
+        "🛠 الاختصارات مفعلة 👇",
+        reply_markup=admin_reply_kb(), parse_mode=ParseMode.HTML,
+    )
     await show_dashboard(update)
 
 
@@ -1172,17 +1192,20 @@ async def cmd_find(update, context):
     if o:
         await send_order(context.bot, update.effective_user.id, o)
     else:
-        await update.message.reply_text("الاستخدام: <code>/find 12</code>")
+        await update.message.reply_text("الاستخدام: <code>/find 12</code>", parse_mode=ParseMode.HTML)
 
 
 @admin_only
 async def cmd_saleprice(update, context):
     m = re.search(r"\d+", " ".join(context.args or []))
     if not m or int(m.group()) <= 0:
-        await update.message.reply_text(f"السعر الحالي: {money(sale_price())}\nللتغيير: <code>/saleprice 15000</code>")
+        await update.message.reply_text(
+            f"السعر الحالي: {money(sale_price())}\nللتغيير: <code>/saleprice 15000</code>",
+            parse_mode=ParseMode.HTML,
+        )
         return
     set_setting("sale_price", m.group())
-    await update.message.reply_text(f"✅ سعر شراء الحساب الان: {money(int(m.group()))}")
+    await update.message.reply_text(f"✅ سعر شراء الحساب الان: {money(int(m.group()))}", parse_mode=ParseMode.HTML)
 
 
 @admin_only
@@ -1205,8 +1228,11 @@ async def cmd_restore(update, context):
         await restore_db(update, context, rep.document)
         return
     context.user_data["astate"] = "restore"
-    await msg.reply_text("♻️ <b>استرداد نسخة</b>\nارسل الان ملف النسخة الاحتياطية (<code>.db</code>) هنا.\n"
-                         "سنحفظ نسخة امان من بياناتك الحالية قبل الاستبدال.")
+    await msg.reply_text(
+        "♻️ <b>استرداد نسخة</b>\nارسل الان ملف النسخة الاحتياطية (<code>.db</code>) هنا.\n"
+        "سنحفظ نسخة امان من بياناتك الحالية قبل الاستبدال.",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def setup_admin_commands(bot, chat_id):
@@ -1271,7 +1297,10 @@ async def send_backup(bot, note="", force=False, chat_id=None):
                    f"• 👥 زبائن: {info['users']}\n📏 {kb:,.0f} KB • ✅ سليمة\n"
                    f"♻️ للاسترداد: ارسل الملف للبوت مع الكابشن <code>/restore</code>")
             with open(tmp, "rb") as f:
-                await bot.send_document(target, f, filename=os.path.basename(tmp), caption=cap)
+                await bot.send_document(
+                    target, f, filename=os.path.basename(tmp),
+                    caption=cap, parse_mode=ParseMode.HTML,
+                )
             _last_backup[0] = time.time()
             return True
         except Exception as ex:
@@ -1313,9 +1342,12 @@ async def restore_db(update, context, doc):
     me = update.effective_user.id
     name = (doc.file_name or "").lower()
     if not name.endswith((".db", ".sqlite", ".sqlite3")) or (doc.file_size or 0) > 20 * 1024 * 1024:
-        await msg.reply_text("⚠️ ارسل ملف النسخة الاحتياطية (<code>.db</code>) بحجم اقل من 20MB.")
+        await msg.reply_text(
+            "⚠️ ارسل ملف النسخة الاحتياطية (<code>.db</code>) بحجم اقل من 20MB.",
+            parse_mode=ParseMode.HTML,
+        )
         return
-    wait = await msg.reply_text("⏳ جاري فحص النسخة واستردادها ...")
+    wait = await msg.reply_text("⏳ جاري فحص النسخة واستردادها ...", parse_mode=ParseMode.HTML)
     tmp = os.path.join(tempfile.gettempdir(), f"khidma_restore_{me}.db")
     try:
         f = await context.bot.get_file(doc.file_id)
@@ -1324,12 +1356,21 @@ async def restore_db(update, context, doc):
             await send_backup(context.bot, "(امان قبل الاسترداد)", force=True, chat_id=me)
         async with _bk_lock:
             n, s, u = await asyncio.to_thread(_restore_sync, tmp)
-        await wait.edit_text(f"✅ <b>تمت الاستعادة بنجاح</b>\n📦 الطلبات: {n}\n💰 بيع حسابات: {s}\n👥 الزبائن: {u}")
+        await wait.edit_text(
+            f"✅ <b>تمت الاستعادة بنجاح</b>\n📦 الطلبات: {n}\n💰 بيع حسابات: {s}\n👥 الزبائن: {u}",
+            parse_mode=ParseMode.HTML,
+        )
     except ValueError:
-        await wait.edit_text("❌ الملف غير صالح (تالف او ليس قاعدة بيانات البوت). لم يتغير شي.")
+        await wait.edit_text(
+            "❌ الملف غير صالح (تالف او ليس قاعدة بيانات البوت). لم يتغير شي.",
+            parse_mode=ParseMode.HTML,
+        )
     except Exception as ex:
         log.error("restore failed: %s", ex)
-        await wait.edit_text("❌ فشلت الاستعادة، راجع اللوج. بياناتك الحالية لم تتغير.")
+        await wait.edit_text(
+            "❌ فشلت الاستعادة، راجع اللوج. بياناتك الحالية لم تتغير.",
+            parse_mode=ParseMode.HTML,
+        )
     finally:
         try:
             os.remove(tmp)
@@ -1422,13 +1463,18 @@ async def receipt_failed(update, context, text, file_id, alert_reason=None):
     if left <= 0:
         paid = ud.get("paid", 0)
         reset(context, u.id)
-        await msg.reply_text("🚫 تجاوزت عدد المحاولات المسموحة.\nتواصل مع الدعم وسنساعدك.",
-                             reply_markup=Kb([[Btn("📲 واتساب", url=WA)], [home_btn()]]))
+        await msg.reply_text(
+            "🚫 تجاوزت عدد المحاولات المسموحة.\nتواصل مع الدعم وسنساعدك.",
+            reply_markup=Kb([[Btn("📲 واتساب", url=WA)], [home_btn()]]), parse_mode=ParseMode.HTML,
+        )
         await notify(context.bot, admin_chat(),
                      f"🚨 زبون استنفد محاولات التحقق: {e(u.full_name)} (<code>{u.id}</code>) — محول سابقا: {money(paid)}",
                      Kb([[Btn("💬 رد", callback_data=f"a:ru:{u.id}")]]))
         return
-    await msg.reply_text(f"{text}\n\n🔁 المحاولات المتبقية: <b>{left}</b>\nارسل الاشعار الصحيح:", reply_markup=abort_kb())
+    await msg.reply_text(
+        f"{text}\n\n🔁 المحاولات المتبقية: <b>{left}</b>\nارسل الاشعار الصحيح:",
+        reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
+    )
 
 
 async def handle_receipt(update, context):
@@ -1440,7 +1486,7 @@ async def handle_receipt(update, context):
         await receipt_failed(update, context, f"⚠️ هذا الاشعار استخدم {where} ولا يمكن تكراره.", ph.file_id,
                              "اشعار مكرر")
         return
-    wait = await msg.reply_text("🔍 <b>جاري قراءة الاشعار والتحقق منه ...</b>")
+    wait = await msg.reply_text("🔍 <b>جاري قراءة الاشعار والتحقق منه ...</b>", parse_mode=ParseMode.HTML)
     ocr = await read_receipt(context.bot, ph.file_id)
     try:
         await wait.delete()
@@ -1452,8 +1498,10 @@ async def handle_receipt(update, context):
         ud["rcpts"].append(dict(fid=ph.file_id, uid=ph.file_unique_id, trx="", amount=0))
         ud["manual"] = True
         ud["state"] = "confirm"
-        await msg.reply_text("📥 استلمنا الاشعار. التحقق الآلي غير متاح حاليا وسيراجعه الادمن يدويا.\n\n"
-                             + summary_text(ud), reply_markup=confirm_kb())
+        await msg.reply_text(
+            "📥 استلمنا الاشعار. التحقق الآلي غير متاح حاليا وسيراجعه الادمن يدويا.\n\n" + summary_text(ud),
+            reply_markup=confirm_kb(), parse_mode=ParseMode.HTML,
+        )
         return
 
     code, text, info = analyze(ocr)
@@ -1484,11 +1532,15 @@ async def handle_receipt(update, context):
             f"💳 هذا الاشعار: <b>{money(info['amount'])}</b>\n💰 المطلوب: <b>{money(need)}</b>\n"
             f"📥 استلمنا لحد الان: <b>{money(paid)}</b>\n"
             f"❗ <b>الناقص: {money(need - paid)}</b>\n{LINE}\n"
-            f"حول الناقص وارسل اشعاره، والمبالغ تتجمع تلقائيا 👇", reply_markup=abort_kb())
+            f"حول الناقص وارسل اشعاره، والمبالغ تتجمع تلقائيا 👇",
+            reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
+        )
     elif paid == need:
         ud["state"] = "confirm"
-        await msg.reply_text(f"✅ <b>تم التحقق من الاشعار</b>\n💳 {money(info['amount'])} • الاسم مطابق ✔️\n\n"
-                             + summary_text(ud), reply_markup=confirm_kb())
+        await msg.reply_text(
+            f"✅ <b>تم التحقق من الاشعار</b>\n💳 {money(info['amount'])} • الاسم مطابق ✔️\n\n" + summary_text(ud),
+            reply_markup=confirm_kb(), parse_mode=ParseMode.HTML,
+        )
     else:
         ud["state"] = "excess"
         extra = paid - need
@@ -1498,7 +1550,9 @@ async def handle_receipt(update, context):
             f"➕ <b>زيادة: {money(extra)}</b>\n{LINE}\nشنو تحب نعمل في الزيادة؟",
             reply_markup=Kb([[Btn("💼 اضافتها لمحفظتي", callback_data="ov:wallet")],
                              [Btn("↩️ استرجاعها لي", callback_data="ov:refund")],
-                             [Btn("❌ الغاء الطلب", callback_data="abort")]]))
+                             [Btn("❌ الغاء الطلب", callback_data="abort")]]),
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def confirm_order(update, context):
@@ -1639,13 +1693,13 @@ async def send_alipay_guide(bot, chat_id):
         paths = [os.path.join(ASSET_DIR, f) for f in files if os.path.exists(os.path.join(ASSET_DIR, f))]
         try:
             if not paths:
-                await bot.send_message(chat_id, caption)
+                await bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML)
                 continue
             for i, pth in enumerate(paths):
                 cap = caption if i == 0 else None
                 fid = _img_ids.get(pth)
                 with open(pth, "rb") as fh:
-                    msg = await bot.send_photo(chat_id, fid or fh, caption=cap)
+                    msg = await bot.send_photo(chat_id, fid or fh, caption=cap, parse_mode=ParseMode.HTML)
                 if not fid and msg.photo:
                     _img_ids[pth] = msg.photo[-1].file_id
         except TelegramError as ex:
@@ -1687,7 +1741,7 @@ async def handover_forward(update, context, sid):
     s = get_sale(sid)
     if not s or s["user_id"] != update.effective_user.id or s["status"] not in ("accepted", "delivered"):
         reset(context, update.effective_user.id)
-        await msg.reply_text("⚠️ لا يمكن التسليم لهذا الطلب الان.", reply_markup=back_home_kb())
+        await msg.reply_text("⚠️ لا يمكن التسليم لهذا الطلب الان.", reply_markup=back_home_kb(), parse_mode=ParseMode.HTML)
         return
     adm = admin_chat()
     if not ud.get("hs_sent"):
@@ -1699,10 +1753,13 @@ async def handover_forward(update, context, sid):
                                        reply_markup=Kb([[Btn(f"📂 طلب SELL-{sid}", callback_data=f"s:v:{sid}")]]))
     except TelegramError as ex:
         log.warning("handover copy failed: %s", ex)
-        await msg.reply_text("⚠️ تعذر ارسال الرسالة، حاول مرة اخرى.")
+        await msg.reply_text("⚠️ تعذر ارسال الرسالة، حاول مرة اخرى.", parse_mode=ParseMode.HTML)
         return
-    await msg.reply_text("✅ وصلت للادمن. ارسل اي بيانات اضافية، وحين تنتهي اضغط:",
-                         reply_markup=Kb([[Btn("✅ انتهيت من الارسال", callback_data=f"shdone:{sid}")]]))
+    await msg.reply_text(
+        "✅ وصلت للادمن. ارسل اي بيانات اضافية، وحين تنتهي اضغط:",
+        reply_markup=Kb([[Btn("✅ انتهيت من الارسال", callback_data=f"shdone:{sid}")]]),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ════════════════════════ ازرار الزبون ════════════════════════
@@ -1964,7 +2021,7 @@ async def admin_order_action(update, context, parts):
 
     if act == "ru":
         ud["astate"], ud["aarg"] = "reply", int(arg)
-        await bot.send_message(me, f"💬 اكتب ردك للزبون <code>{arg}</code>:")
+        await bot.send_message(me, f"💬 اكتب ردك للزبون <code>{arg}</code>:", parse_mode=ParseMode.HTML)
         return
     if act == "ban":
         with db() as c:
@@ -1996,7 +2053,7 @@ async def admin_order_action(update, context, parts):
         await safe_edit(q, f"❌ اختار سبب رفض <b>ORD-{oid}</b>:", reject_kb(oid))
     elif act == "rc":
         ud["astate"], ud["aarg"] = "reject", oid
-        await bot.send_message(me, f"✍️ اكتب سبب رفض ORD-{oid}:")
+        await bot.send_message(me, f"✍️ اكتب سبب رفض ORD-{oid}:", parse_mode=ParseMode.HTML)
     elif act == "rr":
         reason = REJECT_REASONS.get(parts[3] if len(parts) > 3 else "", "غير محدد")
         await do_reject(context, o, reason, q)
@@ -2011,8 +2068,12 @@ async def admin_order_action(update, context, parts):
             await safe_edit(q, f"⚠️ لازم تقبل الطلب اولا.\n\n{order_card(o)}", admin_kb(o))
             return
         ud["astate"], ud["aarg"] = "deliver", oid
-        await bot.send_message(me, f"📤 ارسل الان الملف (او رسالة) لتسليمه للزبون في <b>ORD-{oid}</b>.\n"
-                                   f"سيتم ارساله وتحويل الطلب الى «منفذ» تلقائيا.")
+        await bot.send_message(
+            me,
+            f"📤 ارسل الان الملف (او رسالة) لتسليمه للزبون في <b>ORD-{oid}</b>.\n"
+            f"سيتم ارساله وتحويل الطلب الى «منفذ» تلقائيا.",
+            parse_mode=ParseMode.HTML,
+        )
     elif act == "done":
         if s != "approved":
             await safe_edit(q, f"⚠️ لازم يكون الطلب مقبولا اولا.\n\n{order_card(o)}", admin_kb(o))
@@ -2080,7 +2141,7 @@ async def admin_sale_action(update, context, parts):
         await safe_edit(q, f"❌ اختار سبب رفض <b>SELL-{sid}</b>:", sale_reject_kb(sid))
     elif act == "rc":
         ud["astate"], ud["aarg"] = "s_reject", sid
-        await bot.send_message(me, f"✍️ اكتب سبب رفض SELL-{sid}:")
+        await bot.send_message(me, f"✍️ اكتب سبب رفض SELL-{sid}:", parse_mode=ParseMode.HTML)
     elif act == "rr":
         await do_sale_reject(context, s, SALE_REJECT.get(parts[3] if len(parts) > 3 else "", "غير محدد"), q)
     elif act == "got":
@@ -2146,16 +2207,16 @@ async def deliver(update, context, oid):
     back = Kb([[Btn("🛠 لوحة الادمن", callback_data="adm")]])
     o = get_order(oid)
     if not o or o["status"] != "approved":
-        await msg.reply_text("⚠️ الطلب غير موجود او ليس في حالة «مقبول».", reply_markup=back)
+        await msg.reply_text("⚠️ الطلب غير موجود او ليس في حالة «مقبول».", reply_markup=back, parse_mode=ParseMode.HTML)
         return
     await notify(bot, o["user_id"], f"📦 <b>تسليم طلبك ORD-{oid}</b> ⬇️")
     try:
         await bot.copy_message(o["user_id"], msg.chat_id, msg.message_id)
     except TelegramError as ex:
-        await msg.reply_text(f"⚠️ تعذر ارسال الملف للزبون: {e(ex)}", reply_markup=back)
+        await msg.reply_text(f"⚠️ تعذر ارسال الملف للزبون: {e(ex)}", reply_markup=back, parse_mode=ParseMode.HTML)
         return
     await complete_order(bot, oid)
-    await msg.reply_text(f"✅ تم تسليم ORD-{oid} وتحويله الى «منفذ».", reply_markup=back)
+    await msg.reply_text(f"✅ تم تسليم ORD-{oid} وتحويله الى «منفذ».", reply_markup=back, parse_mode=ParseMode.HTML)
 
 
 # ════════════════════════ الرسائل ════════════════════════
@@ -2168,71 +2229,78 @@ async def admin_text(update, context, txt):
     if s == "reply":
         ok = await notify(context.bot, arg, f"💬 <b>رسالة من الدعم</b>\n{LINE}\n{e(txt)}",
                           Kb([[Btn("💬 رد", callback_data="contact")]]))
-        await msg.reply_text("✅ تم الارسال." if ok else "⚠️ تعذر الارسال (ربما حظر البوت).", reply_markup=back)
+        await msg.reply_text("✅ تم الارسال." if ok else "⚠️ تعذر الارسال (ربما حظر البوت).", reply_markup=back, parse_mode=ParseMode.HTML)
     elif s == "reject":
         o = get_order(arg)
         if o and await do_reject(context, o, clip(txt, 200)):
-            await msg.reply_text(f"✅ تم رفض ORD-{arg}.", reply_markup=back)
+            await msg.reply_text(f"✅ تم رفض ORD-{arg}.", reply_markup=back, parse_mode=ParseMode.HTML)
         else:
-            await msg.reply_text("⚠️ لا يمكن رفض هذا الطلب.", reply_markup=back)
+            await msg.reply_text("⚠️ لا يمكن رفض هذا الطلب.", reply_markup=back, parse_mode=ParseMode.HTML)
     elif s == "s_reject":
         sl = get_sale(arg)
         if sl and await do_sale_reject(context, sl, clip(txt, 200)):
-            await msg.reply_text(f"✅ تم رفض SELL-{arg}.", reply_markup=back)
+            await msg.reply_text(f"✅ تم رفض SELL-{arg}.", reply_markup=back, parse_mode=ParseMode.HTML)
         else:
-            await msg.reply_text("⚠️ لا يمكن رفض هذا الطلب.", reply_markup=back)
+            await msg.reply_text("⚠️ لا يمكن رفض هذا الطلب.", reply_markup=back, parse_mode=ParseMode.HTML)
     elif s == "saleprice":
         m = re.search(r"\d+", txt.translate(_DIGITS).replace(",", ""))
         if not m or int(m.group()) <= 0:
-            await msg.reply_text("❌ اكتب رقما صحيحا.", reply_markup=back)
+            await msg.reply_text("❌ اكتب رقما صحيحا.", reply_markup=back, parse_mode=ParseMode.HTML)
             return True
         set_setting("sale_price", m.group())
-        await msg.reply_text(f"✅ سعر شراء الحساب الان: {money(int(m.group()))}", reply_markup=back)
+        await msg.reply_text(f"✅ سعر شراء الحساب الان: {money(int(m.group()))}", reply_markup=back, parse_mode=ParseMode.HTML)
     elif s == "deliver":
         await deliver(update, context, arg)
     elif s == "restore":
-        await msg.reply_text("⚠️ ارسل ملف النسخة (.db) وليس نصا.", reply_markup=back)
+        await msg.reply_text("⚠️ ارسل ملف النسخة (.db) وليس نصا.", reply_markup=back, parse_mode=ParseMode.HTML)
     elif s == "broadcast":
         ud["bc_text"] = txt
-        await msg.reply_text(f"📢 <b>معاينة:</b>\n{LINE}\n{e(txt)}\n{LINE}\nارسال للجميع؟",
-                             reply_markup=Kb([[Btn("✅ ارسال", callback_data="adm:bcgo"), Btn("❌ الغاء", callback_data="adm")]]))
+        await msg.reply_text(
+            f"📢 <b>معاينة:</b>\n{LINE}\n{e(txt)}\n{LINE}\nارسال للجميع؟",
+            reply_markup=Kb([[Btn("✅ ارسال", callback_data="adm:bcgo"), Btn("❌ الغاء", callback_data="adm")]]),
+            parse_mode=ParseMode.HTML,
+        )
     elif s == "find":
         m = re.search(r"\d+", txt)
         o = get_order(int(m.group())) if m else None
         if o:
             await send_order(context.bot, update.effective_user.id, o)
         else:
-            await msg.reply_text("❌ الطلب غير موجود.", reply_markup=back)
+            await msg.reply_text("❌ الطلب غير موجود.", reply_markup=back, parse_mode=ParseMode.HTML)
     elif s in ("ban", "unban"):
         m = re.search(r"\d+", txt)
         if not m:
-            await msg.reply_text("❌ ايدي غير صحيح.", reply_markup=back)
+            await msg.reply_text("❌ ايدي غير صحيح.", reply_markup=back, parse_mode=ParseMode.HTML)
             return True
         with db() as c:
             n = c.execute("UPDATE users SET banned=? WHERE user_id=?",
                           (1 if s == "ban" else 0, int(m.group()))).rowcount
-        await msg.reply_text(("🚷 تم الحظر." if s == "ban" else "✅ تم فك الحظر.") if n else "❌ المستخدم غير موجود.",
-                             reply_markup=back)
+        await msg.reply_text(
+            ("🚷 تم الحظر." if s == "ban" else "✅ تم فك الحظر.") if n else "❌ المستخدم غير موجود.",
+            reply_markup=back, parse_mode=ParseMode.HTML,
+        )
     elif s == "wal":
         parts = txt.strip().split(maxsplit=2)
         if len(parts) < 2:
-            await msg.reply_text("❌ الصيغة: <code>ايدي المبلغ ملاحظة</code>", reply_markup=back)
+            await msg.reply_text("❌ الصيغة: <code>ايدي المبلغ ملاحظة</code>", reply_markup=back, parse_mode=ParseMode.HTML)
             return True
         try:
             uid = int(digits_only(parts[0]))
             amt = int(parts[1].translate(_DIGITS).replace(",", ""))
         except ValueError:
-            await msg.reply_text("❌ ايدي او مبلغ غير صحيح.", reply_markup=back)
+            await msg.reply_text("❌ ايدي او مبلغ غير صحيح.", reply_markup=back, parse_mode=ParseMode.HTML)
             return True
         note = parts[2].strip() if len(parts) >= 3 else "تعديل رصيد"
         with db() as c:
             if not c.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone():
-                await msg.reply_text("❌ المستخدم غير موجود.", reply_markup=back)
+                await msg.reply_text("❌ المستخدم غير موجود.", reply_markup=back, parse_mode=ParseMode.HTML)
                 return True
             wallet_add(c, uid, amt, note)
         await msg.reply_text(
             f"✅ تم تعديل رصيد {uid}: {'+' if amt >= 0 else ''}{money(amt)}\n"
-            f"الرصيد الحالي: {money(get_balance(uid))}", reply_markup=back)
+            f"الرصيد الحالي: {money(get_balance(uid))}",
+            reply_markup=back, parse_mode=ParseMode.HTML,
+        )
         await notify(
             context.bot, uid,
             f"💼 <b>تم تعديل رصيدك</b>\n{'➕' if amt >= 0 else '➖'} {money(abs(amt))} • {e(note)}\n"
@@ -2243,7 +2311,7 @@ async def admin_text(update, context, txt):
             code = parts[1].strip().upper()
             with db() as c:
                 c.execute("UPDATE coupons SET active=0 WHERE code=?", (code,))
-            await msg.reply_text(f"🔴 تم ايقاف الكود <code>{e(code)}</code>.", reply_markup=back)
+            await msg.reply_text(f"🔴 تم ايقاف الكود <code>{e(code)}</code>.", reply_markup=back, parse_mode=ParseMode.HTML)
             return True
         if len(parts) >= 2:
             code = parts[0].strip().upper()
@@ -2251,16 +2319,22 @@ async def admin_text(update, context, txt):
                 pct = int(parts[1].translate(_DIGITS))
                 mx = int(parts[2].translate(_DIGITS)) if len(parts) >= 3 else 0
             except Exception:
-                await msg.reply_text("❌ الصيغة: <code>CODE نسبة عدد</code> مثال: <code>RAMADAN 20 50</code>", reply_markup=back)
+                await msg.reply_text(
+                    "❌ الصيغة: <code>CODE نسبة عدد</code> مثال: <code>RAMADAN 20 50</code>",
+                    reply_markup=back, parse_mode=ParseMode.HTML,
+                )
                 return True
             with db() as c:
                 c.execute("INSERT OR REPLACE INTO coupons(code,percent,max_uses,used,active,created) VALUES(?,?,?,?,1,?)",
                           (code, pct, mx, 0, now()))
-            await msg.reply_text(f"✅ كود <code>{e(code)}</code> • خصم {pct}% • حد {mx or '∞'}", reply_markup=back)
+            await msg.reply_text(
+                f"✅ كود <code>{e(code)}</code> • خصم {pct}% • حد {mx or '∞'}",
+                reply_markup=back, parse_mode=ParseMode.HTML,
+            )
         else:
-            await msg.reply_text("❌ الصيغة: <code>CODE نسبة عدد</code>", reply_markup=back)
+            await msg.reply_text("❌ الصيغة: <code>CODE نسبة عدد</code>", reply_markup=back, parse_mode=ParseMode.HTML)
     else:
-        await msg.reply_text("⚠️ انتهت الجلسة.", reply_markup=back)
+        await msg.reply_text("⚠️ انتهت الجلسة.", reply_markup=back, parse_mode=ParseMode.HTML)
     return True
 
 
@@ -2275,9 +2349,13 @@ async def user_text(update, context, txt):
         o = get_order(int(m.group())) if m else None
         reset(context, u.id)
         if o and o["user_id"] == u.id:
-            await msg.reply_text(user_card(o), reply_markup=Kb([[Btn("🔙 طلباتي", callback_data="my")], [home_btn()]]))
+            await msg.reply_text(
+                user_card(o),
+                reply_markup=Kb([[Btn("🔙 طلباتي", callback_data="my")], [home_btn()]]),
+                parse_mode=ParseMode.HTML,
+            )
         else:
-            await msg.reply_text("❌ الطلب غير موجود.", reply_markup=main_kb(u.id))
+            await msg.reply_text("❌ الطلب غير موجود.", reply_markup=main_kb(u.id), parse_mode=ParseMode.HTML)
         return True
     if state == "support":
         reset(context, u.id)
@@ -2285,40 +2363,53 @@ async def user_text(update, context, txt):
         if adm:
             await notify(context.bot, adm, f"💬 <b>رسالة دعم جديدة</b>\n👤 {e(u.full_name)} (<code>{u.id}</code>)\n{LINE}\n{e(txt)}",
                          Kb([[Btn("💬 رد", callback_data=f"a:ru:{u.id}")]]))
-        await msg.reply_text("✅ وصلت رسالتك للدعم، حنرد عليك هنا قريباً 🌹", reply_markup=main_kb(u.id))
+        await msg.reply_text("✅ وصلت رسالتك للدعم، حنرد عليك هنا قريباً 🌹", reply_markup=main_kb(u.id), parse_mode=ParseMode.HTML)
         return True
     if state == "name":
         if len(txt.strip()) < 3:
-            await msg.reply_text("❌ اكتب اسمك الكامل (3 حروف على الاقل):", reply_markup=abort_kb())
+            await msg.reply_text("❌ اكتب اسمك الكامل (3 حروف على الاقل):", reply_markup=abort_kb(), parse_mode=ParseMode.HTML)
             return True
         ud["fullname"] = txt.strip()
         ud["state"] = "phone"
-        await msg.reply_text("📱 <b>الخطوة 2/5</b>\nاكتب رقم تلفونك (زين / ارياب / سوداني):", reply_markup=abort_kb())
+        await msg.reply_text(
+            "📱 <b>الخطوة 2/5</b>\nاكتب رقم تلفونك (زين / ارياب / سوداني):",
+            reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
+        )
         return True
     if state == "phone":
         ph = digits_only(txt)
         if len(ph) < 9:
-            await msg.reply_text("❌ رقم غير صحيح، اكتب رقم تلفون صحيح:", reply_markup=abort_kb())
+            await msg.reply_text("❌ رقم غير صحيح، اكتب رقم تلفون صحيح:", reply_markup=abort_kb(), parse_mode=ParseMode.HTML)
             return True
         ud["phone"] = ph
         ud["state"] = "details"
-        await msg.reply_text("📝 <b>الخطوة 3/5</b>\nاكتب تفاصيل الطلب (رابط الحساب / الايدي / اي ملاحظة):", reply_markup=abort_kb())
+        await msg.reply_text(
+            "📝 <b>الخطوة 3/5</b>\nاكتب تفاصيل الطلب (رابط الحساب / الايدي / اي ملاحظة):",
+            reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
+        )
         return True
     if state == "details":
         if len(txt.strip()) < 3:
-            await msg.reply_text("❌ اكتب تفاصيل الطلب:", reply_markup=abort_kb())
+            await msg.reply_text("❌ اكتب تفاصيل الطلب:", reply_markup=abort_kb(), parse_mode=ParseMode.HTML)
             return True
         ud["details"] = txt.strip()
         ud["state"] = "coupon"
-        await msg.reply_text("🎟 <b>الخطوة 4/5</b>\nعندك كود خصم؟ اكتبو هنا، او اضغط تخطي:",
-                             reply_markup=Kb([[Btn("⏭ تخطي", callback_data="skipc")], [Btn("❌ الغاء", callback_data="abort")]]))
+        await msg.reply_text(
+            "🎟 <b>الخطوة 4/5</b>\nعندك كود خصم؟ اكتبو هنا، او اضغط تخطي:",
+            reply_markup=Kb([[Btn("⏭ تخطي", callback_data="skipc")], [Btn("❌ الغاء", callback_data="abort")]]),
+            parse_mode=ParseMode.HTML,
+        )
         return True
     if state == "coupon":
         if txt.strip().lower() not in ("", "تخطي", "skip"):
             r, err = check_coupon(txt.strip(), u.id)
             if err:
-                await msg.reply_text(err, reply_markup=Kb([[Btn("⏭ تخطي", callback_data="skipc")],
-                                                           [Btn("❌ الغاء", callback_data="abort")]]))
+                await msg.reply_text(
+                    err,
+                    reply_markup=Kb([[Btn("⏭ تخطي", callback_data="skipc")],
+                                   [Btn("❌ الغاء", callback_data="abort")]]),
+                    parse_mode=ParseMode.HTML,
+                )
                 return True
             base_p = PRODUCTS[ud["pid"]]["price"]
             ud["coupon"] = r["code"]
@@ -2327,43 +2418,57 @@ async def user_text(update, context, txt):
         return True
     if state == "s_name":
         if len(txt.strip()) < 3:
-            await msg.reply_text("❌ اكتب اسم صاحب الحساب كامل:", reply_markup=abort_kb())
+            await msg.reply_text("❌ اكتب اسم صاحب الحساب كامل:", reply_markup=abort_kb(), parse_mode=ParseMode.HTML)
             return True
         ud["s_name"] = txt.strip()
         ud["state"] = "s_bank"
-        await msg.reply_text("🏦 <b>بيع حساب — الخطوة 2/4</b>\nاكتب رقم حسابك في بنكك:", reply_markup=abort_kb())
+        await msg.reply_text(
+            "🏦 <b>بيع حساب — الخطوة 2/4</b>\nاكتب رقم حسابك في بنكك:",
+            reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
+        )
         return True
     if state == "s_bank":
         b = digits_only(txt)
         if len(b) < 5:
-            await msg.reply_text("❌ رقم حساب غير صحيح:", reply_markup=abort_kb())
+            await msg.reply_text("❌ رقم حساب غير صحيح:", reply_markup=abort_kb(), parse_mode=ParseMode.HTML)
             return True
         ud["s_bank"] = b
         ud["state"] = "s_phone"
-        await msg.reply_text("📱 <b>بيع حساب — الخطوة 3/4</b>\nاكتب رقم حساب Alipay (رقم التلفون المسجل بيهو في Alipay):",
-                             reply_markup=abort_kb())
+        await msg.reply_text(
+            "📱 <b>بيع حساب — الخطوة 3/4</b>\nاكتب رقم حساب Alipay (رقم التلفون المسجل بيهو في Alipay):",
+            reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
+        )
         return True
     if state == "s_phone":
         ph = digits_only(txt)
         if len(ph) < 9:
-            await msg.reply_text("❌ رقم غير صحيح:", reply_markup=abort_kb())
+            await msg.reply_text("❌ رقم غير صحيح:", reply_markup=abort_kb(), parse_mode=ParseMode.HTML)
             return True
         ud["s_phone"] = ph
         ud["state"] = "s_notes"
-        await msg.reply_text("📝 <b>بيع حساب — الخطوة 4/4</b>\nاي ملاحظة اضافية؟ اكتبها او اكتب (لا):", reply_markup=abort_kb())
+        await msg.reply_text(
+            "📝 <b>بيع حساب — الخطوة 4/4</b>\nاي ملاحظة اضافية؟ اكتبها او اكتب (لا):",
+            reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
+        )
         return True
     if state == "s_notes":
         ud["s_notes"] = "" if txt.strip().lower() in ("لا", "no", "-", "بدون") else txt.strip()
         ud["state"] = "s_confirm"
-        await msg.reply_text(sale_summary(ud),
-                             reply_markup=Kb([[Btn("✅ تأكيد وارسال", callback_data="sconfirm")],
-                                              [Btn("❌ الغاء", callback_data="abort")]]))
+        await msg.reply_text(
+            sale_summary(ud),
+            reply_markup=Kb([[Btn("✅ تأكيد وارسال", callback_data="sconfirm")],
+                             [Btn("❌ الغاء", callback_data="abort")]]),
+            parse_mode=ParseMode.HTML,
+        )
         return True
     if state == "s_handover":
         await handover_forward(update, context, ud.get("sid"))
         return True
     if state in ("photo", "confirm", "excess"):
-        await msg.reply_text("📸 ارسل لقطة الاشعار كصورة، او اضغط تأكيد اذا خلصت.", reply_markup=abort_kb())
+        await msg.reply_text(
+            "📸 ارسل لقطة الاشعار كصورة، او اضغط تأكيد اذا خلصت.",
+            reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
+        )
         return True
 
     q_low = txt.strip().lower()
@@ -2373,10 +2478,10 @@ async def user_text(update, context, txt):
             rows = [[Btn(f"{p['emoji']} {p['name']} • {p['price']:,} ج", callback_data=f"prod:{p['id']}")]
                     for p in matches[:8]]
             rows.append([home_btn()])
-            await msg.reply_text("🔎 <b>نتائج البحث:</b>", reply_markup=Kb(rows))
+            await msg.reply_text("🔎 <b>نتائج البحث:</b>", reply_markup=Kb(rows), parse_mode=ParseMode.HTML)
             return True
 
-    await msg.reply_text("👋 اهلاً بيك، اختار من القائمة تحت 👇", reply_markup=main_kb(u.id))
+    await msg.reply_text("👋 اهلاً بيك، اختار من القائمة تحت 👇", reply_markup=main_kb(u.id), parse_mode=ParseMode.HTML)
     return True
 
 
@@ -2411,7 +2516,10 @@ async def on_message(update, context):
             if is_admin(u.id) and ud.get("astate") == "restore":
                 await restore_db(update, context, msg.document)
                 return
-            await msg.reply_text("⚠️ ارسل ملف النسخة من داخل لوحة الادمن > استرداد.", reply_markup=back_home_kb())
+            await msg.reply_text(
+                "⚠️ ارسل ملف النسخة من داخل لوحة الادمن > استرداد.",
+                reply_markup=back_home_kb(), parse_mode=ParseMode.HTML,
+            )
             return
 
     if msg.photo:
@@ -2421,7 +2529,7 @@ async def on_message(update, context):
         if ud.get("state") in ("photo", "confirm", "excess"):
             await handle_receipt(update, context)
             return
-        await msg.reply_text("📸 الصورة وصلت، لكن ما في طلب شغال حالياً.", reply_markup=main_kb(u.id))
+        await msg.reply_text("📸 الصورة وصلت، لكن ما في طلب شغال حالياً.", reply_markup=main_kb(u.id), parse_mode=ParseMode.HTML)
         return
 
     txt = (msg.text or "").strip()
@@ -2439,7 +2547,10 @@ async def on_message(update, context):
             await do_backup_cmd(update, context)
         elif act == "rst":
             ud["astate"] = "restore"
-            await msg.reply_text("♻️ <b>استرداد نسخة</b>\nارسل الان ملف النسخة الاحتياطية (<code>.db</code>) هنا.")
+            await msg.reply_text(
+                "♻️ <b>استرداد نسخة</b>\nارسل الان ملف النسخة الاحتياطية (<code>.db</code>) هنا.",
+                parse_mode=ParseMode.HTML,
+            )
         elif act == "shop":
             await cmd_shop(update, context)
         return
@@ -2492,7 +2603,8 @@ def main():
     init_db()
     load_admins()
     start_health_server()
-    app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
+    defaults = Defaults(parse_mode=ParseMode.HTML)
+    app = ApplicationBuilder().token(TOKEN).defaults(defaults).post_init(post_init).build()
 
     app.add_handler(TypeHandler(Update, guard), group=-1)
     app.add_handler(CommandHandler("start", cmd_start))
