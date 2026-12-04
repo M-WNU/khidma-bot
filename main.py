@@ -7,6 +7,7 @@ KHIDMA | خدمة  —  V7
 - 3 اقسام جديدة (الفيديو والصوتيات / الاعمال والمشاريع / ادارة السوشيال)
 - نسخ احتياطي واسترداد حقيقي (فحص سلامة + نسخة امان قبل الاسترداد + بدون تعطيل البوت)
 - نظام الدعوات والمكافآت يعمل مع الطلبات ومع بيع الحسابات
+- سيرفر HTTP خفيف على PORT لتوافق Web Service المجانية مع فحص المنافذ و UptimeRobot
 
 تشغيل:
     pip install -r requirements.txt
@@ -24,6 +25,8 @@ import time
 import sqlite3
 import logging
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import contextmanager
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -2455,6 +2458,24 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     log.warning("Unhandled bot error: %s", context.error)
 
 
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    port = int(os.getenv("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("Health server listening on port %s", port)
+
+
 # ════════════════════════ التشغيل ════════════════════════
 async def post_init(app):
     init_db()
@@ -2470,6 +2491,7 @@ def main():
         raise RuntimeError("TELEGRAM_TOKEN غير مضبوط في متغيرات البيئة.")
     init_db()
     load_admins()
+    start_health_server()
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
 
     app.add_handler(TypeHandler(Update, guard), group=-1)
