@@ -2396,6 +2396,7 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["state"] = None
     await update.message.reply_text("أهلاً بيك في البوت 👋\nاختار من القايمة:", reply_markup=main_kb)
     async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"chat_id: {update.effective_chat.id}")
 
 async def cmd_setadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
