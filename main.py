@@ -5,7 +5,7 @@ KHIDMA | خدمة  —  V6
 - محفظة، كوبونات، دعوة اصدقاء، تسليم ملفات من الادمن، تذكيرات، فتح/اغلاق المتجر
 
 تشغيل:
-    pip install "python-telegram-bot[job-queue]>=20.7" anthropic
+    pip install -r requirements.txt
     export TELEGRAM_TOKEN="..."  ADMIN_ID="123456789"  ANTHROPIC_API_KEY="sk-ant-..."
     python khidma_bot.py
 """
@@ -15,11 +15,16 @@ import json
 import html
 import base64
 import asyncio
+import time
+import shutil
 import sqlite3
 import logging
+import tempfile
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from telegram import (
     Update, BotCommand,
@@ -62,6 +67,7 @@ REF_BONUS = int(os.getenv("REF_BONUS", "2000"))           # مكافأة الد�
 REMIND_MIN = int(os.getenv("REMIND_MIN", "30"))           # تذكير الادمن بعد كم دقيقة
 MAX_PENDING = 3
 MAX_FAILS = 4
+BACKUP_GAP = int(os.getenv("BACKUP_GAP", "120"))         # اقل فاصل (ثواني) بين نسختين احتياطيتين تلقائيتين
 LINE = "━━━━━━━━━━━━━━"
 
 # ════════════════════════ المنتجات ════════════════════════
@@ -566,7 +572,7 @@ def admin_home_kb(pending):
         [Btn("📊 الاحصائيات", callback_data="adm:stats"), Btn("📢 رسالة جماعية", callback_data="adm:bc")],
         [Btn("🎟 الكوبونات", callback_data="adm:cpn"), Btn("💼 تعديل رصيد", callback_data="adm:wal")],
         [Btn("🚷 حظر", callback_data="adm:ban"), Btn("✅ فك حظر", callback_data="adm:unban")],
-        [Btn(shop, callback_data="adm:shop")],
+        [Btn(shop, callback_data="adm:shop"), Btn("💾 نسخة احتياطية", callback_data="adm:bak")],
     ])
 
 
@@ -1032,6 +1038,7 @@ async def confirm_order(update, context):
     await safe_edit(q, f"🎉 <b>تم استلام طلبك ORD-{oid}</b>\n{LINE}\n⏳ قيد المراجعة، سنرد عليك قريبا هنا.\n"
                        f"🔎 تتبعو من «طلباتي».", Kb([[Btn("📦 طلباتي", callback_data="my")], [home_btn()]]))
     o = get_order(oid)
+    await send_backup(context.bot, f"(طلب جديد ORD-{oid})")
     if AUTO_APPROVE and verified in (1, 3):
         o = await approve_order(context.bot, oid) or o
     if ADMIN_ID:
@@ -1071,6 +1078,7 @@ async def complete_order(bot, oid):
     await notify(bot, o["user_id"], f"🎉 <b>تم تنفيذ طلبك ORD-{oid}</b>\n{LINE}\n"
                                     f"شكرا لثقتك في {SHOP} 🌹\nكيف كانت تجربتك؟ قيمنا:", stars)
     await referral_reward(bot, o)
+    await send_backup(bot, f"(تنفيذ ORD-{oid})")
     return o
 
 
@@ -1212,6 +1220,9 @@ async def admin_cb(update, context, d):
     elif d in ("adm:ban", "adm:unban"):
         ud["astate"] = d[4:]
         await safe_edit(q, "🆔 ارسل ايدي المستخدم (ارقام):")
+    elif d == "adm:bak":
+        ok = await send_backup(bot, "(يدوية)", force=True)
+        await notify(bot, ADMIN_ID, "✅ ارسلنا النسخة الاحتياطية اعلاه." if ok else "⚠️ تعذر عمل النسخة، راجع اللوج.", back)
     elif d == "adm:shop":
         set_setting("open", "1" if get_setting("open", "1") == "0" else "0")
         await show_dashboard(update)
@@ -1543,6 +1554,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u, msg, ud = update.effective_user, update.message, context.user_data
     upsert_user(u)
+    if is_admin(u.id) and msg.document and (msg.caption or "").strip().lower().startswith("/restore"):
+        await restore_db(update, context)
+        return
     if is_admin(u.id) and ud.get("astate") == "deliver":
         oid = ud.pop("aarg", None)
         ud.pop("astate", None)
@@ -1554,7 +1568,109 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await msg.reply_text("📸 ارسل الاشعار كصورة (Screenshot) وليس كملف.", reply_markup=abort_kb())
         return
+    if ud.get("state") in ("excess", "confirm"):
+        await msg.reply_text("👆 اكمل بالازرار اعلاه (تأكيد / الغاء).")
+        return
     await msg.reply_text("📌 اختار خدمة اولا، وارسل الاشعار حين نطلبو منك.", reply_markup=main_kb())
+
+
+# ════════════════════════ الاستضافة المجانية: بقاء الخدمة + النسخ الاحتياطي ════════════════════════
+class _Ping(BaseHTTPRequestHandler):
+    """سيرفر صغير يرد 200 عشان Render يعتبر الخدمة شغالة (Web Service لازم يفتح بورت)."""
+
+    def _head(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+
+    def do_GET(self):
+        self._head()
+        self.wfile.write(b"KHIDMA bot is running")
+
+    def do_HEAD(self):
+        self._head()
+
+    def log_message(self, *args):
+        pass
+
+
+def start_keepalive():
+    port = int(os.getenv("PORT", "0") or 0)
+    if not port:
+        return
+    srv = HTTPServer(("0.0.0.0", port), _Ping)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("keep-alive server on port %s", port)
+
+
+_last_backup = [0.0]
+
+
+async def send_backup(bot, note="", force=False):
+    """يرسل نسخة من قاعدة البيانات للادمن (القرص في الاستضافة المجانية يتمسح مع كل ريستارت)."""
+    if not ADMIN_ID or not os.path.exists(DB_PATH):
+        return False
+    if not force and time.time() - _last_backup[0] < BACKUP_GAP:
+        return False
+    tmp = os.path.join(tempfile.gettempdir(), f"khidma_backup_{datetime.now():%Y%m%d_%H%M%S}.db")
+    try:
+        src, dst = sqlite3.connect(DB_PATH), sqlite3.connect(tmp)
+        src.backup(dst)
+        dst.close()
+        src.close()
+        with open(tmp, "rb") as f:
+            await bot.send_document(ADMIN_ID, f, filename=os.path.basename(tmp),
+                                    caption=f"💾 نسخة احتياطية {note}\nللاستعادة: ارسل الملف للبوت مع الكابشن /restore")
+        _last_backup[0] = time.time()
+        return True
+    except Exception as ex:
+        log.warning("backup failed: %s", ex)
+        return False
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+async def restore_db(update, context):
+    msg = update.message
+    doc = msg.document
+    if not (doc.file_name or "").lower().endswith(".db") or (doc.file_size or 0) > 20 * 1024 * 1024:
+        await msg.reply_text("⚠️ ارسل ملف النسخة الاحتياطية (.db) بحجم اقل من 20MB.")
+        return
+    tmp = os.path.join(tempfile.gettempdir(), "khidma_restore.db")
+    try:
+        f = await context.bot.get_file(doc.file_id)
+        await f.download_to_drive(tmp)
+        chk = sqlite3.connect(tmp)
+        ok = chk.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        has = chk.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'").fetchone()
+        chk.close()
+        if not ok or not has:
+            await msg.reply_text("❌ الملف غير صالح (ليس قاعدة بيانات البوت).")
+            return
+        shutil.copyfile(tmp, DB_PATH)
+        init_db()
+        with db() as c:
+            n = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+            u = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        await msg.reply_text(f"✅ تمت الاستعادة.\n📦 الطلبات: {n}\n👥 الزبائن: {u}")
+    except Exception as ex:
+        log.error("restore failed: %s", ex)
+        await msg.reply_text("❌ فشلت الاستعادة، راجع اللوج.")
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+async def backup_job(context: ContextTypes.DEFAULT_TYPE):
+    with db() as c:
+        n = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0] + c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    if n:
+        await send_backup(context.bot, "(دورية)", force=True)
 
 
 # ════════════════════════ المهام الدورية والتشغيل ════════════════════════
@@ -1609,6 +1725,10 @@ async def post_init(app):
         BotCommand("help", "كيف اطلب"),
         BotCommand("cancel", "الغاء العملية الحالية"),
     ])
+    if app.bot_data.get("fresh") and ADMIN_ID:
+        await notify(app.bot, ADMIN_ID, "⚠️ <b>بدأ البوت بقاعدة بيانات جديدة (فارغة)</b>\n"
+                                        "لو هذا اول تشغيل تجاهل الرسالة. لو كان عندك بيانات قبل كده، "
+                                        "ارسل اخر نسخة احتياطية (.db) مع الكابشن <code>/restore</code>.")
 
 
 def main():
@@ -1618,10 +1738,13 @@ def main():
         log.warning("ADMIN_ID غير مضبوط - لوحة الادمن معطلة")
     if not _claude:
         log.warning("ANTHROPIC_API_KEY/anthropic غير متوفر - الاشعارات ستذهب للمراجعة اليدوية")
+    fresh = not os.path.exists(DB_PATH)
     init_db()
+    start_keepalive()
     app = (ApplicationBuilder().token(TOKEN)
            .defaults(Defaults(parse_mode=ParseMode.HTML))
            .post_init(post_init).build())
+    app.bot_data["fresh"] = fresh
     app.add_handler(TypeHandler(Update, guard), group=-1)
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("orders", my_orders))
@@ -1637,6 +1760,7 @@ def main():
     app.add_error_handler(on_error)
     if app.job_queue:
         app.job_queue.run_repeating(remind_job, interval=600, first=60)
+        app.job_queue.run_repeating(backup_job, interval=6 * 3600, first=3600)
     else:
         log.warning("job-queue غير مثبت - التذكيرات معطلة (pip install 'python-telegram-bot[job-queue]')")
     log.info("KHIDMA V6 شغال - %d خدمة", len(PRODUCTS))
