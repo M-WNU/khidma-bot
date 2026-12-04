@@ -2209,3 +2209,15 @@ async def admin_text(update, context, txt):
                              reply_markup=back)
     elif s == "wal":
         m 
+# ════════════════ تشغيل البوت ════════════════
+def main():
+    if not TOKEN:
+        log.error("❌ TELEGRAM_TOKEN غير مضبوط في Environment Variables")
+        return
+    init_db()
+    app = ApplicationBuilder().token(TOKEN).defaults(Defaults(parse_mode=ParseMode.HTML)).build()
+    # هنا بتتسجل الهاندلرات بتاعتك - لو عندك دالة build_app استخدمها بدل السطور دي
+    app.run_polling(drop_pending_updates=True)
+
+if __name__ == "__main__":
+    main()
