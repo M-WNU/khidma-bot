@@ -2395,6 +2395,41 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     context.user_data["state"] = None
     await update.message.reply_text("أهلاً بيك في البوت 👋\nاختار من القايمة:", reply_markup=main_kb)
+    async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"chat_id: {update.effective_chat.id}")
+
+async def cmd_setadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid != ADMIN_ID and uid not in ADMINS:
+        await update.message.reply_text("ما عندك صلاحية")
+        return
+    if not context.args:
+        await update.message.reply_text("استخدم: /setadmin <id>")
+        return
+    try:
+        new_id = int(context.args[0])
+        ADMINS.add(new_id)
+        await update.message.reply_text(f"تم إضافة مشرف: {new_id}")
+    except:
+        await update.message.reply_text("ID غير صحيح")
+
+async def cmd_exportdb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid != ADMIN_ID and uid not in ADMINS:
+        await update.message.reply_text("ما عندك صلاحية")
+        return
+    try:
+        await update.message.reply_document(document=open(DB_PATH, "rb"), filename="orders.db")
+    except Exception as e:
+        await update.message.reply_text(f"خطأ: {e}")
+
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid != ADMIN_ID and uid not in ADMINS:
+        await update.message.reply_text("ما عندك صلاحية")
+        return
+    context.user_data["state"] = "broadcast"
+    await update.message.reply_text("أرسل رسالة الإذاعة الآن:")
 def main():
     init_db()
     app = Application.builder().token(TOKEN).build()
