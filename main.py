@@ -2296,21 +2296,25 @@ async def user_text(update, context, txt):
         return True
     if state == "coupon":
         if txt.strip().lower() not in ("", "تخطي", "skip"):
-            r, err = check_coupon(txt.strip(), u.id)
+            err = check_coupon(txt.strip(), ud)
             if err:
-                await msg.reply_text(err + "\nاكتب كود صحيح او اضغط تخطي:", reply_markup=Kb([[Btn("⏭ تخطي", callback_data="skipc")], [Btn("❌ الغاء", callback_data="abort")]]))
+                await msg.reply_text(err, reply_markup=kb([["تخطي", "scoupon"]]))
                 return True
-            ud["coupon"] = r["code"]
-            ud["discount"] = int(PRODUCTS[ud["pid"]]["price"] * r["percent"] / 100)
+        ud["coupon"] = txt.strip()
         await payment_screen(update, context)
         return True
-            if state == "s_name":
+    if state == "s_name":
         if len(txt.strip()) < 3:
-            await msg.reply_text("❌ اكتب اسم صاحب حساب بنكك كامل:", reply_markup=abort_kb())
+            await msg.reply_text("❌ اكتب اسم صاحب الحساب كامل", reply_markup=abort_kb())
             return True
         ud["s_name"] = txt.strip()
-        ud["state"] = "s_bank"
-        await msg.reply_text("💰 <b>بيع حساب — الخطوة 2/4</b>\nاكتب رقم حساب بنكك (البيستلم المبلغ):", reply_markup=abort_kb())
+        await msg.reply_text("📱 اكتب رقم حسابك - مثال: بنكك/الخرطوم/اوكاش/فوري", reply_markup=abort_kb())
+        return True
+    if state == "s_bank":
+        if not txt.strip():
+            await msg.reply_text("❌ اكتب رقم الحساب", reply_markup=abort_kb())
+            return True
+        ud["s_bank"] = txt.strip()
         return True
     if state == "s_bank":
         b = digits_only(txt)
