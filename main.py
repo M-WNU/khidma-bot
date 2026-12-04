@@ -2207,24 +2207,21 @@ async def admin_text(update, context, txt):
                           (1 if s == "ban" else 0, int(m.group()))).rowcount
         await msg.reply_text(("🚷 تم الحظر." if s == "ban" else "✅ تم فك الحظر.") if n else "❌ المستخدم غير موجود.",
                              reply_markup=back)
-                elif s == "wal":
-        parts = txt.replace(",", " ").split()
-        if len(parts) < 2:
-            await msg.reply_text("❌ الصيغة: <code>ايدي المبلغ ملاحظة</code>\nمثال: <code>123456 5000 تعويض</code>", reply_markup=back)
-            return True
+    elif s == "wal":
         try:
-            uid = int(re.search(r"\d+", parts[0]).group())
-            amt = int(parts[1].translate(_DIGITS))
-        except Exception:
-            await msg.reply_text("❌ ايدي او مبلغ غير صحيح.", reply_markup=back)
+            k, v = txt.split("=", 1)
+        except ValueError:
+            await msg.reply_text("الصيغة: العنوان=المبلغ")
             return True
-        note = " ".join(parts[2:]) or "تعديل ادمن"
-        with db() as c:
-            if not c.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone():
-                await msg.reply_text("❌ المستخدم غير موجود.", reply_markup=back)
-                return True
-            wallet_add(c, uid, amt, note)
-        await msg.reply_text(f"✅ تم تعديل رصيد {uid}: {'+' if amt >= 0 else ''}{money(amt)}\nالرصيد الحالي: {money(get_balance(uid))}", reply_markup=back)
+        k = k.strip()
+        if k in ("cash", "bank", "korek"):
+            cur = get_wallet()
+            cur[k] = int(v)
+            set_wallet(cur)
+            await msg.reply_text(f"✅ تم تحديث {k} = {v} ج.س", reply_markup=admin_kb())
+        else:
+            await msg.reply_text("العنوان لازم يكون cash أو bank أو korek")
+        return True.reply_text(f"✅ تم تعديل رصيد {uid}: {'+' if amt >= 0 else ''}{money(amt)}\nالرصيد الحالي: {money(get_balance(uid))}", reply_markup=back)
         await notify(context.bot, uid, f"💼 <b>تم تعديل رصيدك</b>\n{'➕' if amt >= 0 else '➖'} {money(abs(amt))} • {e(note)}\n💰 رصيدك الحالي: {money(get_balance(uid))}")
     elif s == "coupon":
         parts = txt.strip().split()
