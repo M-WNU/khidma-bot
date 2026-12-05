@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-KHIDMA | خدمة  —  V8.1 (معدّلة بالكامل)
-أهم التحسينات في V8.1:
-- خطوة تأكيد صريحة لاستعمال رصيد المحفظة (✅ تأكيد استعمال الرصيد / ↩️ إلغاء استعمال الرصيد)
-- إمكانية إدخال أو تعديل كود الخصم مباشرة من شاشة الدفع أو في الخطوة 4/5 مع تطبيق الخصم أولاً ثم الرصيد
-- إخفاء لوحة الأدمن الثابتة (إزالة is_persistent=True وإغلاقها تلقائياً بعد اختيار زر لتفادي بقائها 24 ساعة)
-- إرجاع الرصيد تلقائياً للمحفظة عند إلغاء الطلب من الزبون أو رفضه من الأدمن مع تسجيل الحركة في wallet_log
-- قفل لكل مستخدم (user_locks) + معاملات SQLite آمنة لمنع الخصم المزدوج أو تكرار الطلبات
-- تحذير واضح في اللوج إذا لم يكن JobQueue مثبتاً (python-telegram-bot[job-queue])
+KHIDMA | خدمة  —  V8.2 (النسخة النهائية المعدّلة)
+أهم المزايا في V8.2:
+1. كود خصم ترحيبي عشوائي 10% لمرة واحدة يختلف من شخص لآخر عند أول طلب، مع زر نسخ فوري (CopyTextButton)
+2. رجوع استخدام الرصيد وتأكيد استخدام الرصيد بوضوح في شاشة الدفع (مع إمكانية تعديل/تأكيد استعمال الرصيد)
+3. جائزة 2,000 جنيه لكل إحالة ناجحة (عند إتمام المدعو أول طلب أو بيع حساب)، وكل 3 إحالات ناجحة يولّد له البوت كود خصم 10% تلقائياً مع زر نسخ
+4. قسم/زر خاص يعرض للزبائن أكواد الخصم المتاحة والخاصة بهم مع زر نسخ لكل كود مباشرة
+5. إخفاء لوحة الأدمن تلقائياً بعد الاختيار، إرجاع الرصيد تلقائياً عند الإلغاء/الرفض، وقفل لكل مستخدم ومعاملات SQLite آمنة
 
 تشغيل:
     pip install -r requirements.txt
@@ -21,6 +20,8 @@ import json
 import html
 import base64
 import asyncio
+import secrets
+import string
 import time
 import sqlite3
 import logging
@@ -82,11 +83,12 @@ _claude = anthropic.AsyncAnthropic(api_key=ANTHROPIC_KEY) if (anthropic and ANTH
 NAME_MIN_MATCH = int(os.getenv("NAME_MIN_MATCH", "3"))
 STRICT_ACCOUNT = os.getenv("STRICT_ACCOUNT", "1") == "1"
 AUTO_APPROVE = os.getenv("AUTO_APPROVE", "0") == "1"
-REF_BONUS = int(os.getenv("REF_BONUS", "2000"))
+REF_BONUS = int(os.getenv("REF_BONUS", "2000"))          # جائزة 2,000 جنيه لكل إحالة ناجحة
+REF_MILESTONE = int(os.getenv("REF_MILESTONE", "3"))    # كل 3 إحالات ناجحة = كود خصم 10%
+MILESTONE_PCT = int(os.getenv("MILESTONE_PCT", "10"))
+WELCOME_PCT = int(os.getenv("WELCOME_PCT", "10"))         # خصم 10% لأول طلب بكود عشوائي لمرة واحدة
 REMIND_MIN = int(os.getenv("REMIND_MIN", "30"))
 SALE_PRICE_DEFAULT = int(os.getenv("SALE_PRICE", "15000"))   # سعر شراء حساب Alipay
-WELCOME_CODE = os.getenv("WELCOME_CODE", "WELCOME10").strip().upper()
-WELCOME_PCT = int(os.getenv("WELCOME_PCT", "10"))
 MAX_PENDING = 3
 MAX_SALES_ACTIVE = 2
 MAX_FAILS = 4
@@ -327,7 +329,7 @@ def init_db():
             file_uid TEXT, trx_id TEXT, amount INTEGER, created TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS coupons(
             code TEXT PRIMARY KEY, percent INTEGER, max_uses INTEGER DEFAULT 0, used INTEGER DEFAULT 0,
-            active INTEGER DEFAULT 1, created TEXT)""")
+            active INTEGER DEFAULT 1, owner_id INTEGER DEFAULT 0, kind TEXT DEFAULT 'general', created TEXT)""")
         c.execute("CREATE TABLE IF NOT EXISTS coupon_uses(code TEXT, user_id INTEGER, PRIMARY KEY(code,user_id))")
         c.execute("""CREATE TABLE IF NOT EXISTS wallet_log(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount INTEGER, note TEXT, created TEXT)""")
@@ -345,8 +347,11 @@ def init_db():
             _add_col(c, "orders", col, typ)
         for col, typ in (("banned", "INTEGER DEFAULT 0"), ("joined", "TEXT"), ("balance", "INTEGER DEFAULT 0"),
                          ("ref_by", "INTEGER"), ("ref_paid", "INTEGER DEFAULT 0"),
+                         ("ref_completed", "INTEGER DEFAULT 0"), ("ref_milestones", "INTEGER DEFAULT 0"),
                          ("saved_name", "TEXT"), ("saved_phone", "TEXT")):
             _add_col(c, "users", col, typ)
+        for col, typ in (("owner_id", "INTEGER DEFAULT 0"), ("kind", "TEXT DEFAULT 'general'")):
+            _add_col(c, "coupons", col, typ)
         for col, typ in (("reminded", "INTEGER DEFAULT 0"), ("updated", "TEXT"), ("reason", "TEXT")):
             _add_col(c, "sales", col, typ)
         c.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_status ON orders(user_id, status)")
@@ -354,9 +359,7 @@ def init_db():
         c.execute("CREATE INDEX IF NOT EXISTS idx_receipts_uid ON receipts(file_uid)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_receipts_trx ON receipts(trx_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_sales_user_status ON sales(user_id, status)")
-        if WELCOME_CODE and WELCOME_PCT > 0:
-            c.execute("INSERT OR IGNORE INTO coupons(code,percent,max_uses,used,active,created) VALUES(?,?,0,0,1,?)",
-                      (WELCOME_CODE, WELCOME_PCT, now()))
+        c.execute("CREATE INDEX IF NOT EXISTS idx_coupons_owner ON coupons(owner_id)")
 
 
 def get_setting(k, default=""):
@@ -390,6 +393,68 @@ def sale_price():
         return int(get_setting("sale_price", str(SALE_PRICE_DEFAULT)))
     except ValueError:
         return SALE_PRICE_DEFAULT
+
+
+def _generate_unique_code(c, prefix: str, length: int = 6) -> str:
+    alphabet = string.ascii_uppercase + string.digits
+    for _ in range(30):
+        rand_part = "".join(secrets.choice(alphabet) for _ in range(length))
+        code = f"{prefix}{rand_part}"
+        exists = c.execute("SELECT 1 FROM coupons WHERE code=?", (code,)).fetchone()
+        if not exists:
+            return code
+    return f"{prefix}{secrets.token_hex(4).upper()}"
+
+
+def get_or_create_welcome_coupon(uid: int) -> tuple[str | None, bool]:
+    """
+    ينشئ للزبون كود خصم 10% لمرة واحدة عند أول طلب إذا لم يكن لديه كود ترحيبي سابق
+    ولم يكمل أي طلب ناجح من قبل.
+    يرجع: (الكود, هل تم إنشاؤه الآن؟)
+    """
+    if WELCOME_PCT <= 0:
+        return None, False
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        existing = c.execute(
+            "SELECT code, used, max_uses, active FROM coupons WHERE owner_id=? AND kind='welcome'",
+            (uid,),
+        ).fetchone()
+        if existing:
+            if existing["active"] and (not existing["max_uses"] or existing["used"] < existing["max_uses"]):
+                return existing["code"], False
+            return None, False
+
+        completed = c.execute(
+            "SELECT 1 FROM orders WHERE user_id=? AND status IN ('approved','done') LIMIT 1",
+            (uid,),
+        ).fetchone()
+        if completed:
+            return None, False
+
+        code = _generate_unique_code(c, "FIRST", 5)
+        c.execute(
+            "INSERT INTO coupons(code,percent,max_uses,used,active,owner_id,kind,created) VALUES(?,?,1,0,1,?,'welcome',?)",
+            (code, WELCOME_PCT, uid, now()),
+        )
+        return code, True
+
+
+def get_user_available_coupons(uid: int):
+    """يعرض الأكواد الخاصة بالمستخدم والأكواد العامة المتاحة له والتي لم يستخدمها من قبل."""
+    with db() as c:
+        rows = c.execute(
+            """SELECT cp.* FROM coupons cp
+               WHERE cp.active=1
+                 AND (cp.max_uses=0 OR cp.used < cp.max_uses)
+                 AND (cp.owner_id=0 OR cp.owner_id=?)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM coupon_uses cu WHERE cu.code=cp.code AND cu.user_id=?
+                 )
+               ORDER BY CASE WHEN cp.owner_id=? THEN 0 ELSE 1 END, cp.created DESC""",
+            (uid, uid, uid),
+        ).fetchall()
+    return rows
 
 
 def get_order(oid):
@@ -437,6 +502,12 @@ def get_balance(uid):
 def wallet_add(c, uid, amount, note):
     c.execute("UPDATE users SET balance=COALESCE(balance,0)+? WHERE user_id=?", (amount, uid))
     c.execute("INSERT INTO wallet_log(user_id,amount,note,created) VALUES(?,?,?,?)", (uid, amount, note, now()))
+
+
+def refund_amount(o):
+    if o["verified"] == 2:
+        return int(o["price"] or 0)
+    return max(0, int((o["paid"] or 0) - (o["excess"] or 0)) + int(o["wallet_used"] or 0))
 
 
 def auto_refund_order_wallet(oid: int, note: str) -> int:
@@ -705,6 +776,10 @@ def copy_acct_btn():
     return Btn("📋 نسخ رقم الحساب", copy_text=CopyTextButton(text=OUR_ACCOUNT))
 
 
+def copy_code_btn(code: str, label: str | None = None):
+    return Btn(label or f"📋 نسخ {code}", copy_text=CopyTextButton(text=code))
+
+
 def main_kb(uid=None):
     rows, row = [], []
     for cid, (em, name) in CATS.items():
@@ -717,9 +792,10 @@ def main_kb(uid=None):
     rows += [
         [Btn(f"💰 بيع حساب Alipay • {sale_price():,} ج", callback_data="sell")],
         [Btn("🔎 تتبع طلبي", callback_data="track"), Btn("📦 طلباتي", callback_data="my")],
-        [Btn("💼 محفظتي", callback_data="wallet"), Btn("🎁 ادعُ اصدقاءك", callback_data="ref")],
-        [Btn("💳 طريقة الدفع", callback_data="pay"), Btn("❓ كيف اطلب", callback_data="help")],
-        [Btn("💬 تواصل معنا", callback_data="contact"), Btn("📲 واتساب", url=WA)],
+        [Btn("💼 محفظتي", callback_data="wallet"), Btn("🎟 أكواد الخصم", callback_data="coupons")],
+        [Btn("🎁 ادعُ اصدقاءك", callback_data="ref"), Btn("💳 طريقة الدفع", callback_data="pay")],
+        [Btn("❓ كيف اطلب", callback_data="help"), Btn("💬 تواصل معنا", callback_data="contact")],
+        [Btn("📲 واتساب", url=WA)],
     ]
     if uid and is_admin(uid):
         rows.append([Btn("🛠 لوحة الادمن", callback_data="adm")])
@@ -845,7 +921,7 @@ def welcome_text(name):
         f"يا <b>{e(name)}</b> 👋 منصتك للخدمات الرقمية والاكاديمية.\n\n"
         f"🛍 <b>{len(PRODUCTS)}</b> خدمة في <b>{len(CATS)}</b> اقسام\n"
         f"🤖 تحقق تلقائي من الدفع خلال ثواني\n"
-        f"🎟 كوبونات خصم • 💼 محفظة • 🎁 مكافآت دعوة\n"
+        f"🎟 كوبونات خصم • 💼 محفظة • 🎁 {REF_BONUS:,} ج لكل دعوة + كود {MILESTONE_PCT}% كل {REF_MILESTONE} دعوات\n"
         f"💰 نشتري حسابات Alipay بـ {sale_price():,} ج\n"
         f"🔁 تعديلات مجانية على كل خدمة\n{LINE}\n"
         f"👇 اختار القسم، او <b>اكتب اسم اي خدمة للبحث</b>:"
@@ -884,20 +960,12 @@ HELP_TEXT = (
     "4️⃣ ارسل <b>لقطة شاشة الاشعار</b> — البوت يقراها ويتحقق من الاسم والمبلغ تلقائيا 🤖\n"
     "5️⃣ نبدأ التنفيذ ونبلغك، ونسلمك الشغل هنا في البوت\n\n"
     f"{LINE}\n📌 <b>مهم</b>\n"
+    f"• عند أول طلب يولّد لك البوت كود خصم <b>{WELCOME_PCT}%</b> لمرة واحدة مع زر نسخ.\n"
+    f"• كل دعوة ناجحة تمنحك <b>{money(REF_BONUS)}</b>، وكل <b>{REF_MILESTONE}</b> دعوات ناجحة تمنحك كود خصم <b>{MILESTONE_PCT}%</b>.\n"
     "• لو المبلغ <b>ناقص</b> حول الباقي وارسل اشعاره، والمبالغ تتجمع.\n"
     "• لو المبلغ <b>زايد</b> تختار: يضاف لمحفظتك او يرجع ليك.\n"
-    "• الاشعار لازم يكون للحساب الصحيح وغير مكرر.\n"
-    "• عندك كود خصم؟ اكتبو في الخطوة 4 او من زر كود الخصم في شاشة الدفع.\n"
-    "• ممكن تلغي الطلب من «طلباتي» وهو قيد المراجعة.\n"
-    "• عندك حساب Alipay موثق؟ تقدر تبيعو لينا من زر «بيع حساب Alipay».\n"
-    "• الاوامر: /start /orders /wallet /invite /help /cancel /myid"
+    "• الاوامر: /start /orders /wallet /coupons /invite /help /cancel /myid"
 )
-
-
-def refund_amount(o):
-    if o["verified"] == 2:
-        return int(o["price"] or 0)
-    return max(0, int((o["paid"] or 0) - (o["excess"] or 0)) + int(o["wallet_used"] or 0))
 
 
 def order_card(o):
@@ -985,7 +1053,7 @@ def summary_text(ud):
     if ud.get("discount"):
         t += f"🎟 خصم ({e(ud.get('coupon'))}): -{money(ud['discount'])}\n"
     if ud.get("wallet"):
-        t += f"💼 من رصيدك: -{money(ud['wallet'])}\n"
+        t += f"💼 المؤكد من رصيدك: -{money(ud['wallet'])}\n"
     if paid:
         t += f"💳 المحول (تم التحقق): {money(paid)}\n"
     excess = 0 if ud.get("manual") else max(0, paid - need)
@@ -1077,8 +1145,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
     reset(context, u.id)
     msg_text = welcome_text(u.first_name or "صديقنا")
-    if not existed and WELCOME_CODE and WELCOME_PCT > 0:
-        msg_text += f"\n\n🎁 <b>هدية ترحيبية:</b> استخدم كود <code>{e(WELCOME_CODE)}</code> لخصم <b>{WELCOME_PCT}%</b> على اول طلب!"
     await show(update, msg_text, main_kb(u.id))
 
 
@@ -1148,19 +1214,58 @@ async def wallet_page(update, context):
     await show(update, t, back_home_kb())
 
 
+async def coupons_page(update, context):
+    uid = update.effective_user.id
+    rows = get_user_available_coupons(uid)
+    if not rows:
+        await show(
+            update,
+            f"🎟 <b>أكواد الخصم</b>\n{LINE}\nلا توجد أكواد خصم متاحة لك حالياً.\n"
+            f"💡 عند أول طلب يولّد لك البوت كود <b>{WELCOME_PCT}%</b> لمرة واحدة، كما تكسب كود <b>{MILESTONE_PCT}%</b> كل <b>{REF_MILESTONE}</b> إحالات ناجحة!",
+            back_home_kb(),
+        )
+        return
+
+    lines = [f"🎟 <b>أكواد الخصم المتاحة لك</b>\n{LINE}"]
+    btn_rows = []
+    for r in rows[:8]:
+        kind_label = "🎁 كود أول طلب (لمرة واحدة)" if r["kind"] == "welcome" else (
+            "🏆 مكافأة الإحالات" if r["kind"] == "referral_3" else "🎟 كود خصم"
+        )
+        lines.append(
+            f"• <code>{e(r['code'])}</code> — خصم <b>{int(r['percent'])}%</b> ({kind_label})"
+        )
+        btn_rows.append([copy_code_btn(r["code"], f"📋 نسخ الكود {r['code']} ({int(r['percent'])}%)")])
+    btn_rows.append([home_btn()])
+    await show(update, "\n".join(lines) + f"\n{LINE}\nاضغط على زر النسخ لنسخ الكود ثم استخدمه في خانة كود الخصم:", Kb(btn_rows))
+
+
 async def ref_page(update, context):
     uid = update.effective_user.id
     with db() as c:
         n = c.execute("SELECT COUNT(*) FROM users WHERE ref_by=?", (uid,)).fetchone()[0]
+        u_row = c.execute(
+            "SELECT COALESCE(ref_completed,0) rc, COALESCE(ref_milestones,0) rm FROM users WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+        done_refs = int(u_row["rc"]) if u_row else 0
         got = c.execute("SELECT COALESCE(SUM(amount),0) FROM wallet_log WHERE user_id=? AND note LIKE 'مكافأة دعوة%'",
                         (uid,)).fetchone()[0]
+    rem_to_code = (REF_MILESTONE - (done_refs % REF_MILESTONE)) % REF_MILESTONE
+    if rem_to_code == 0 and done_refs > 0:
+        milestone_note = f"🎉 وصلت إلى {done_refs} إحالات ناجحة وتم منحك كود خصم {MILESTONE_PCT}%!"
+    else:
+        milestone_note = f"🎯 متبقي لك <b>{rem_to_code}</b> إحالة ناجحة للحصول على كود خصم <b>{MILESTONE_PCT}%</b>"
+
     bot_user = getattr(context.bot, "username", "") or "bot"
     link = f"https://t.me/{bot_user}?start=ref_{uid}"
     t = (f"🎁 <b>ادعُ اصدقاءك واكسب</b>\n{LINE}\n"
-         f"كل صديق يسجل من رابطك ويكمل اول طلب ليهو (او اول بيع حساب)، تاخد <b>{money(REF_BONUS)}</b> في محفظتك!\n\n"
+         f"• لكل صديق يسجل من رابطك ويكمل أول عملية ناجحة: <b>{money(REF_BONUS)}</b> في محفظتك!\n"
+         f"• وكل <b>{REF_MILESTONE}</b> إحالات ناجحة: كود خصم <b>{MILESTONE_PCT}%</b> إضافي!\n\n"
          f"🔗 رابطك:\n<code>{e(link)}</code>\n{LINE}\n"
-         f"👥 المدعوين: <b>{n}</b>\n💰 ارباحك: <b>{money(got)}</b>")
-    await show(update, t, back_home_kb())
+         f"👥 المسجلين برابطك: <b>{n}</b> • ✅ المكتملين: <b>{done_refs}</b>\n"
+         f"💰 ارباح المحفظة: <b>{money(got)}</b>\n{milestone_note}")
+    await show(update, t, Kb([[Btn("🎟 عرض أكواد الخصم", callback_data="coupons")], [home_btn()]]))
 
 
 # ════════════════════════ لوحة الادمن والاختصارات ════════════════════════
@@ -1530,12 +1635,40 @@ async def start_order(update, context, pid):
                        + (" (او اختر بياناتك المحفوظة):" if saved_name else ":"), Kb(rows))
 
 
+async def prompt_coupon_step(update, context, from_payment=False):
+    ud = context.user_data
+    uid = update.effective_user.id
+    ud["state"] = "coupon"
+    ud["coupon_from_pay"] = from_payment
+
+    code, created_now = get_or_create_welcome_coupon(uid)
+    msg_lines = [
+        "🎟 <b>الخطوة 4/5 — كود الخصم</b>",
+        "عندك كود خصم؟ اكتبو هنا (أو انسخه من أزرار النسخ بالأسفل)، أو اضغط تخطي:",
+    ]
+    kb_rows = []
+    if code:
+        tag_txt = "كود أول طلب خاص بك (لمرة واحدة • خصم 10%):" if created_now else "كود أول طلب الخاص بك (خصم 10%):"
+        msg_lines.append(f"\n🎁 <b>{tag_txt}</b> <code>{e(code)}</code>")
+        kb_rows.append([copy_code_btn(code, f"📋 نسخ كود الخصم {code}")])
+
+    avail = get_user_available_coupons(uid)
+    for cp in avail[:3]:
+        if cp["code"] != code:
+            kb_rows.append([copy_code_btn(cp["code"], f"📋 نسخ {cp['code']} ({int(cp['percent'])}%)")])
+
+    kb_rows.append([Btn("⏭ تخطي", callback_data="skipc"), Btn("❌ الغاء", callback_data="abort")])
+    await show(update, "\n".join(msg_lines), Kb(kb_rows))
+
+
 def check_coupon(code, uid):
     code = code.strip().upper()
     with db() as c:
         r = c.execute("SELECT * FROM coupons WHERE code=?", (code,)).fetchone()
         if not r or not r["active"]:
             return None, "❌ الكود غير صحيح او موقوف."
+        if r["owner_id"] and int(r["owner_id"]) != int(uid):
+            return None, "⚠️ هذا الكود مخصص لحساب آخر."
         if r["max_uses"] and r["used"] >= r["max_uses"]:
             return None, "⚠️ انتهى عدد استخدامات هذا الكود."
         if c.execute("SELECT 1 FROM coupon_uses WHERE code=? AND user_id=?", (code, uid)).fetchone():
@@ -1595,7 +1728,10 @@ async def payment_screen(update, context):
         if not ud.get("coupon") and not ud.get("paid"):
             rows.append([Btn("🎟 عندي كود خصم", callback_data="pay_cpn")])
         if can_wallet:
-            rows.append([Btn("↩️ إلغاء استعمال الرصيد", callback_data="wal:off")])
+            if not wallet:
+                rows.append([Btn(f"💼 استخدم رصيدي ({bal:,} ج)", callback_data="wal:ask")])
+            else:
+                rows.append([Btn("↩️ إلغاء استعمال الرصيد", callback_data="wal:off")])
         rows.append([Btn("❌ الغاء", callback_data="abort")])
         await show(update, text, Kb(rows))
         return
@@ -1801,15 +1937,64 @@ async def approve_order(bot, oid):
 
 
 async def referral_reward(bot, user_id, label):
-    if REF_BONUS <= 0:
+    """
+    يمنح الداعي:
+    1) جائزة REF_BONUS (2,000 جنيه) في المحفظة لكل إحالة ناجحة
+    2) كود خصم MILESTONE_PCT (10%) تلقائياً مع زر نسخ كل REF_MILESTONE (3) إحالات ناجحة
+    """
+    if REF_BONUS <= 0 and REF_MILESTONE <= 0:
         return
+    inviter_id = None
+    bonus_paid = 0
+    new_milestone_code = None
+    total_completed = 0
+
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         u = c.execute("SELECT ref_by, COALESCE(ref_paid,0) rp FROM users WHERE user_id=?", (user_id,)).fetchone()
         if not u or not u["ref_by"] or u["rp"]:
             return
+        inviter_id = int(u["ref_by"])
         c.execute("UPDATE users SET ref_paid=1 WHERE user_id=?", (user_id,))
-        wallet_add(c, u["ref_by"], REF_BONUS, f"مكافأة دعوة ({label})")
-    await notify(bot, u["ref_by"], f"🎁 <b>مبروك!</b> صديقك اكمل اول عملية.\nاضفنا <b>{money(REF_BONUS)}</b> لمحفظتك 💼")
+        c.execute("UPDATE users SET ref_completed=COALESCE(ref_completed,0)+1 WHERE user_id=?", (inviter_id,))
+
+        if REF_BONUS > 0:
+            wallet_add(c, inviter_id, REF_BONUS, f"مكافأة دعوة ({label})")
+            bonus_paid = REF_BONUS
+
+        inv_row = c.execute(
+            "SELECT COALESCE(ref_completed,0) rc, COALESCE(ref_milestones,0) rm FROM users WHERE user_id=?",
+            (inviter_id,),
+        ).fetchone()
+        total_completed = int(inv_row["rc"]) if inv_row else 0
+        claimed_milestones = int(inv_row["rm"]) if inv_row else 0
+
+        if REF_MILESTONE > 0 and MILESTONE_PCT > 0:
+            earned_milestones = total_completed // REF_MILESTONE
+            if earned_milestones > claimed_milestones:
+                new_milestone_code = _generate_unique_code(c, "REF", 5)
+                c.execute(
+                    "INSERT INTO coupons(code,percent,max_uses,used,active,owner_id,kind,created) VALUES(?,?,1,0,1,?,'referral_3',?)",
+                    (new_milestone_code, MILESTONE_PCT, inviter_id, now()),
+                )
+                c.execute(
+                    "UPDATE users SET ref_milestones=? WHERE user_id=?",
+                    (earned_milestones, inviter_id),
+                )
+
+    if inviter_id:
+        msg_parts = [f"🎁 <b>مبروك!</b> صديقك أكمل أول عملية ({e(label)})."]
+        if bonus_paid > 0:
+            msg_parts.append(f"💼 أضفنا <b>{money(bonus_paid)}</b> إلى محفظتك.")
+        kb_rows = []
+        if new_milestone_code:
+            msg_parts.append(
+                f"🏆 وصلت إلى <b>{total_completed}</b> إحالات ناجحة! حصلت على كود خصم <b>{MILESTONE_PCT}%</b>: "
+                f"<code>{e(new_milestone_code)}</code>"
+            )
+            kb_rows.append([copy_code_btn(new_milestone_code, f"📋 نسخ كود الخصم {new_milestone_code}")])
+        kb_rows.append([Btn("🎟 أكواد الخصم", callback_data="coupons"), home_btn()])
+        await notify(bot, inviter_id, "\n".join(msg_parts), Kb(kb_rows))
 
 
 async def complete_order(bot, oid):
@@ -1985,6 +2170,8 @@ async def user_cb(update, context, d):
             await safe_edit(q, HELP_TEXT, back_home_kb())
         elif d == "wallet":
             await wallet_page(update, context)
+        elif d == "coupons":
+            await coupons_page(update, context)
         elif d == "ref":
             await ref_page(update, context)
         elif d == "track":
@@ -2002,12 +2189,7 @@ async def user_cb(update, context, d):
                 await payment_screen(update, context)
         elif d == "pay_cpn":
             if ud.get("state") in ("photo", "confirm") and not ud.get("paid") and not ud.get("coupon"):
-                ud["state"] = "coupon"
-                await safe_edit(
-                    q,
-                    "🎟 <b>إدخال كود خصم</b>\nاكتب كود الخصم الآن (أو اضغط تخطي للعودة للدفع):",
-                    Kb([[Btn("⏭ تخطي", callback_data="skipc")], [Btn("❌ الغاء الطلب", callback_data="abort")]]),
-                )
+                await prompt_coupon_step(update, context, from_payment=True)
         elif d == "wal:ask":
             if ud.get("state") in ("photo", "confirm") and not ud.get("paid"):
                 ud["state"] = "wal_confirm"
@@ -2567,7 +2749,7 @@ async def admin_text(update, context, txt):
                 )
                 return True
             with db() as c:
-                c.execute("INSERT OR REPLACE INTO coupons(code,percent,max_uses,used,active,created) VALUES(?,?,?,?,1,?)",
+                c.execute("INSERT OR REPLACE INTO coupons(code,percent,max_uses,used,active,owner_id,kind,created) VALUES(?,?,?,?,1,0,'general',?)",
                           (code, pct, mx, 0, now()))
             await msg.reply_text(
                 f"✅ كود <code>{e(code)}</code> • خصم {pct}% • حد {mx or '∞'}",
@@ -2637,12 +2819,7 @@ async def user_text(update, context, txt):
             await msg.reply_text("❌ اكتب تفاصيل الطلب:", reply_markup=abort_kb(), parse_mode=ParseMode.HTML)
             return True
         ud["details"] = txt.strip()
-        ud["state"] = "coupon"
-        await msg.reply_text(
-            "🎟 <b>الخطوة 4/5</b>\nعندك كود خصم؟ اكتبو هنا، او اضغط تخطي:",
-            reply_markup=Kb([[Btn("⏭ تخطي", callback_data="skipc")], [Btn("❌ الغاء", callback_data="abort")]]),
-            parse_mode=ParseMode.HTML,
-        )
+        await prompt_coupon_step(update, context, from_payment=False)
         return True
     if state == "coupon":
         if txt.strip().lower() not in ("", "تخطي", "skip"):
@@ -2895,6 +3072,7 @@ def main():
     app.add_handler(CommandHandler("claim", cmd_claim))
     app.add_handler(CommandHandler("orders", my_orders))
     app.add_handler(CommandHandler("wallet", wallet_page))
+    app.add_handler(CommandHandler("coupons", coupons_page))
     app.add_handler(CommandHandler("invite", ref_page))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("pending", cmd_pending))
@@ -2910,7 +3088,7 @@ def main():
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
     app.add_error_handler(error_handler)
 
-    log.info("KHIDMA bot V8.1 running ..")
+    log.info("KHIDMA bot V8.2 running ..")
     app.run_polling(drop_pending_updates=False)
 
 
