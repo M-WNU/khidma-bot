@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-KHIDMA | خدمة  —  V7
-جديد في V7:
-- لوحة ادمن مضمونة: ازرار دائمة تحت + اوامر مختصرة + /myid + /claim (لو ADMIN_ID غلط)
-- قسم "بيع حساب Alipay" (شراء حسابات من الزبائن بـ 15,000 ج والدفع ببنكك) مع شرح بالصور
-- 3 اقسام جديدة (الفيديو والصوتيات / الاعمال والمشاريع / ادارة السوشيال)
-- نسخ احتياطي واسترداد حقيقي (فحص سلامة + نسخة امان قبل الاسترداد + بدون تعطيل البوت)
-- نظام الدعوات والمكافآت يعمل مع الطلبات ومع بيع الحسابات
-- سيرفر HTTP خفيف على PORT لتوافق Web Service المجانية مع فحص المنافذ و UptimeRobot
-- تنسيق HTML موحد لجميع رسائل الادمن والزبون بالكامل
+KHIDMA | خدمة  —  V8
+جديد في V8:
+- حماية التوكن من الظهور في سجلات httpx/Render
+- إصلاح الاستعادة بالكابشن (/restore) + نسخة احتياطية تلقائية عند إيقاف السيرفر (post_shutdown)
+- تفعيل SQLite WAL Mode + فهارس (Indexes) لأداء أسرع ومنع قفل القاعدة
+- حفظ الجلسات (PicklePersistence) حتى لا تضيع طلبات الزبائن عند إعادة تشغيل Render
+- زر نسخ رقم الحساب بضغطة واحدة (CopyTextButton) + كشف نوع الصورة الفعلي (JPEG/PNG/WEBP)
+- تنبيه للأدمن إذا كان تاريخ الإشعار أقدم من 48 ساعة
+- تسليم متعدد الملفات في الطلب الواحد مع زر إنهاء التسليم
+- تذكيرات آلية (كل 10 دقائق) للطلبات المعلقة وطلبات البيع المقبولة المتأخرة
+- حفظ بيانات العميل (الاسم والهاتف) للطلبات القادمة + زر إعادة الطلب (Reorder) + كود خصم ترحيبي تلقائي
 
 تشغيل:
     pip install -r requirements.txt
@@ -29,18 +31,19 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
 from telegram import (
     Update, BotCommand, BotCommandScopeChat, ReplyKeyboardMarkup, KeyboardButton,
-    InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,
+    CopyTextButton, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,
 )
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Conflict, TelegramError
 from telegram.ext import (
     ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler,
-    CommandHandler, ContextTypes, Defaults, MessageHandler, TypeHandler, filters,
+    CommandHandler, ContextTypes, Defaults, MessageHandler, PicklePersistence,
+    TypeHandler, filters,
 )
 
 try:
@@ -49,6 +52,8 @@ except ImportError:  # التحقق الآلي يتعطل والبوت يكمل 
     anthropic = None
 
 logging.basicConfig(format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("khidma")
 
 # ════════════════════════ الاعدادات ════════════════════════
@@ -59,6 +64,7 @@ ADMIN_ID = _ids[0] if _ids else 0          # الادمن الاساسي (تصل
 ADMIN_SECRET = os.getenv("ADMIN_SECRET", "").strip()
 _dyn_admins = set()                        # ادمنية مفعلين بالامر /claim
 DB_PATH = os.getenv("DB_PATH", "orders.db")
+PERSIST_PATH = os.getenv("PERSIST_PATH", "sessions.pkl")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSET_DIR = os.getenv("ASSET_DIR", "") or (
     os.path.join(BASE_DIR, "assets", "alipay")
@@ -73,7 +79,7 @@ OUR_ACCOUNT = os.getenv("OUR_ACCOUNT", "9879847")
 WA = os.getenv("WA_LINK", "https://api.whatsapp.com/send?phone=249900623733&text=اهلا%20KHIDMA")
 
 ANTHROPIC_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6")
 _claude = anthropic.AsyncAnthropic(api_key=ANTHROPIC_KEY) if (anthropic and ANTHROPIC_KEY) else None
 
 NAME_MIN_MATCH = int(os.getenv("NAME_MIN_MATCH", "3"))
@@ -82,6 +88,8 @@ AUTO_APPROVE = os.getenv("AUTO_APPROVE", "0") == "1"
 REF_BONUS = int(os.getenv("REF_BONUS", "2000"))
 REMIND_MIN = int(os.getenv("REMIND_MIN", "30"))
 SALE_PRICE_DEFAULT = int(os.getenv("SALE_PRICE", "15000"))   # سعر شراء حساب Alipay
+WELCOME_CODE = os.getenv("WELCOME_CODE", "WELCOME10").strip().upper()
+WELCOME_PCT = int(os.getenv("WELCOME_PCT", "10"))
 MAX_PENDING = 3
 MAX_SALES_ACTIVE = 2
 MAX_FAILS = 4
@@ -284,6 +292,8 @@ VERIFY_LABEL = {
 def db():
     con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
     try:
         yield con
         con.commit()
@@ -322,13 +332,25 @@ def init_db():
                          ("paid", "INTEGER DEFAULT 0"), ("discount", "INTEGER DEFAULT 0"),
                          ("wallet_used", "INTEGER DEFAULT 0"), ("excess", "INTEGER DEFAULT 0"),
                          ("excess_mode", "TEXT"), ("coupon", "TEXT"), ("verified", "INTEGER DEFAULT 0"),
-                         ("ocr_note", "TEXT"), ("reminded", "INTEGER DEFAULT 0"), ("refunded", "INTEGER DEFAULT 0")):
+                         ("ocr_note", "TEXT"), ("reminded", "INTEGER DEFAULT 0"), ("refunded", "INTEGER DEFAULT 0"),
+                         ("old_date_warn", "INTEGER DEFAULT 0")):
             _add_col(c, "orders", col, typ)
         for col, typ in (("banned", "INTEGER DEFAULT 0"), ("joined", "TEXT"), ("balance", "INTEGER DEFAULT 0"),
-                         ("ref_by", "INTEGER"), ("ref_paid", "INTEGER DEFAULT 0")):
+                         ("ref_by", "INTEGER"), ("ref_paid", "INTEGER DEFAULT 0"),
+                         ("saved_name", "TEXT"), ("saved_phone", "TEXT")):
             _add_col(c, "users", col, typ)
         for col, typ in (("reminded", "INTEGER DEFAULT 0"), ("updated", "TEXT"), ("reason", "TEXT")):
             _add_col(c, "sales", col, typ)
+        # فهارس لتحسين السرعة
+        c.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_status ON orders(user_id, status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_receipts_uid ON receipts(file_uid)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_receipts_trx ON receipts(trx_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_sales_user_status ON sales(user_id, status)")
+        # انشاء الكوبون الترحيبي ان لم يكن موجودا
+        if WELCOME_CODE and WELCOME_PCT > 0:
+            c.execute("INSERT OR IGNORE INTO coupons(code,percent,max_uses,used,active,created) VALUES(?,?,0,0,1,?)",
+                      (WELCOME_CODE, WELCOME_PCT, now()))
 
 
 def get_setting(k, default=""):
@@ -393,6 +415,14 @@ def upsert_user(u):
                   (u.username or "", u.full_name or "", u.id))
 
 
+def get_saved_profile(uid):
+    with db() as c:
+        r = c.execute("SELECT saved_name, saved_phone FROM users WHERE user_id=?", (uid,)).fetchone()
+    if r and r["saved_name"] and r["saved_phone"]:
+        return r["saved_name"], r["saved_phone"]
+    return None, None
+
+
 def get_balance(uid):
     with db() as c:
         r = c.execute("SELECT COALESCE(balance,0) b FROM users WHERE user_id=?", (uid,)).fetchone()
@@ -443,6 +473,13 @@ def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+def parse_dt(s):
+    try:
+        return datetime.strptime(str(s), "%Y-%m-%d %H:%M")
+    except Exception:
+        return None
+
+
 def pname(key):
     p = PRODUCTS.get(key)
     return f"{p['emoji']} {p['name']}" if p else str(key)
@@ -487,6 +524,32 @@ def to_amount(x):
         return int(round(float(s))) if s else None
     except (ValueError, TypeError):
         return None
+
+
+def detect_mime(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/jpeg"
+
+
+def is_receipt_old(date_str: str) -> bool:
+    """فحص اذا كان تاريخ الاشعار المستخرج أقدم من 48 ساعة."""
+    if not date_str:
+        return False
+    s = str(date_str).translate(_DIGITS)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M",
+                "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%Y/%m/%d %H:%M", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            dt = datetime.strptime(s.strip()[:19], fmt)
+            if dt.year >= 2020 and (datetime.now() - dt) > timedelta(hours=48):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def check_name(*names):
@@ -561,7 +624,7 @@ OCR_PROMPT = (
     ' "amount": transferred amount as a plain number (no currency, no commas) or null,\n'
     ' "currency": currency text or null,\n'
     ' "transaction_id": transaction / reference number or null,\n'
-    ' "date": date and time text or null,\n'
+    ' "date": date and time in YYYY-MM-DD HH:MM format if possible or exact text, or null,\n'
     ' "tampering_signs": true if the image looks edited, fake, mismatched fonts, or is a screenshot of a screenshot with cut parts,\n'
     ' "confidence": "high" | "medium" | "low"}'
 )
@@ -574,11 +637,12 @@ async def read_receipt(bot, file_id):
     try:
         f = await bot.get_file(file_id)
         raw = bytes(await f.download_as_bytearray())
+        mime = detect_mime(raw)
         b64 = base64.b64encode(raw).decode()
         resp = await asyncio.wait_for(_claude.messages.create(
             model=CLAUDE_MODEL, max_tokens=600, system=OCR_SYSTEM,
             messages=[{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
+                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}},
                 {"type": "text", "text": OCR_PROMPT}]}]), timeout=60)
         text = "".join(getattr(b, "text", "") for b in resp.content)
         m = re.search(r"\{.*\}", text, re.S)
@@ -612,12 +676,18 @@ def analyze(ocr):
         return "name", (f"🚫 <b>رقم الحساب في الاشعار غير مطابق</b>\n🔢 في الاشعار: <code>{e(acc)}</code>\n"
                         f"✅ الحساب الصحيح: <code>{e(OUR_ACCOUNT)}</code>"), {"rname": rname}
     trx = re.sub(r"\s+", "", str(ocr.get("transaction_id") or ""))[:40]
-    return "ok", "", {"amount": amount, "trx": trx, "rname": rname, "date": str(ocr.get("date") or "")}
+    date_str = str(ocr.get("date") or "")
+    old_warn = is_receipt_old(date_str)
+    return "ok", "", {"amount": amount, "trx": trx, "rname": rname, "date": date_str, "old_warn": old_warn}
 
 
 # ════════════════════════ لوحات الازرار ════════════════════════
 def home_btn():
     return Btn("🏠 القائمة الرئيسية", callback_data="home")
+
+
+def copy_acct_btn():
+    return Btn("📋 نسخ رقم الحساب", copy_text=CopyTextButton(text=OUR_ACCOUNT))
 
 
 def main_kb(uid=None):
@@ -687,7 +757,7 @@ def admin_kb(o):
     if s == "pending":
         rows.append([Btn("✅ قبول", callback_data=f"a:ok:{oid}"), Btn("❌ رفض", callback_data=f"a:rej:{oid}")])
     if s == "approved":
-        rows.append([Btn("📤 تسليم الملف", callback_data=f"a:dl:{oid}"), Btn("🎉 تم التنفيذ", callback_data=f"a:done:{oid}")])
+        rows.append([Btn("📤 تسليم ملفات", callback_data=f"a:dl:{oid}"), Btn("🎉 تم التنفيذ", callback_data=f"a:done:{oid}")])
     if o["excess"] and o["excess_mode"] == "refund":
         rows.append([Btn(f"↩️ تم استرجاع {int(o['excess']):,} ج", callback_data=f"a:rf:{oid}")])
     if s in ("rejected", "cancelled") and not o["refunded"] and refund_amount(o) > 0:
@@ -827,6 +897,8 @@ def order_card(o):
         mode = "يرجع للزبون ↩️" if o["excess_mode"] == "refund" else "اضيف للمحفظة 💼"
         t += f"➕ زيادة {money(o['excess'])} — {mode}\n"
     t += f"🔎 {VERIFY_LABEL.get(o['verified'], '—')}\n"
+    if o["old_date_warn"]:
+        t += "⏰ <b>تنبيه: تاريخ الاشعار أقدم من 48 ساعة!</b>\n"
     if o["trx_id"]:
         t += f"🔢 العملية: <code>{e(clip(o['trx_id'], 60))}</code>\n"
     t += f"📝 {e(clip(o['details'], 300))}\n{LINE}\n📌 الحالة: {em} <b>{lab}</b>\n"
@@ -987,7 +1059,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🛠 <b>وضع الادمن</b> — اختصاراتك جاهزة تحت 👇",
             reply_markup=admin_reply_kb(), parse_mode=ParseMode.HTML,
         )
-    await show(update, welcome_text(u.first_name or "صديقنا"), main_kb(u.id))
+    msg_text = welcome_text(u.first_name or "صديقنا")
+    if not existed and WELCOME_CODE and WELCOME_PCT > 0:
+        msg_text += f"\n\n🎁 <b>هدية ترحيبية:</b> استخدم كود <code>{e(WELCOME_CODE)}</code> لخصم <b>{WELCOME_PCT}%</b> على اول طلب!"
+    await show(update, msg_text, main_kb(u.id))
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1386,6 +1461,34 @@ async def backup_job(context: ContextTypes.DEFAULT_TYPE):
         await send_backup(context.bot, "(دورية)", force=True)
 
 
+async def remind_job(context: ContextTypes.DEFAULT_TYPE):
+    """تذكير تلقائي للادمن بالطلبات المعلقة وللبائعين بتسليم الحساب."""
+    cutoff = datetime.now() - timedelta(minutes=REMIND_MIN)
+    adm = admin_chat()
+    with db() as c:
+        pend = c.execute("SELECT * FROM orders WHERE status='pending' AND COALESCE(reminded,0)=0").fetchall()
+        for o in pend:
+            dt = parse_dt(o["created"])
+            if dt and dt <= cutoff:
+                c.execute("UPDATE orders SET reminded=1 WHERE id=?", (o["id"],))
+                if adm:
+                    await notify(
+                        context.bot, adm,
+                        f"⏰ <b>تذكير:</b> طلب <b>ORD-{o['id']}</b> ({e(pname(o['service']))}) معلق منذ أكثر من {REMIND_MIN} دقيقة!",
+                        Kb([[Btn(f"📂 فتح ORD-{o['id']}", callback_data=f"a:v:{o['id']}")]]),
+                    )
+        sales_acc = c.execute("SELECT * FROM sales WHERE status='accepted' AND COALESCE(reminded,0)=0").fetchall()
+        for s in sales_acc:
+            dt = parse_dt(s["updated"] or s["created"])
+            if dt and (datetime.now() - dt) >= timedelta(hours=2):
+                c.execute("UPDATE sales SET reminded=1 WHERE id=?", (s["id"],))
+                await notify(
+                    context.bot, s["user_id"],
+                    f"⏰ <b>تذكير:</b> تم قبول طلب بيع الحساب <b>SELL-{s['id']}</b> ونحن بانتظار إرسال بيانات الحساب لتحويل <b>{money(s['price'])}</b> لك 💸",
+                    Kb([[Btn("📤 ارسال بيانات الحساب", callback_data=f"sh:{s['id']}")]]),
+                )
+
+
 # ════════════════════════ تدفق الطلب ════════════════════════
 async def start_order(update, context, pid):
     u = update.effective_user
@@ -1399,10 +1502,16 @@ async def start_order(update, context, pid):
                    Kb([[Btn("📦 طلباتي", callback_data="my")], [home_btn()]]))
         return
     reset(context, u.id)
-    context.user_data.update(state="name", pid=pid, rcpts=[], notes=[], paid=0, fails=0, discount=0, coupon="")
+    context.user_data.update(state="name", pid=pid, rcpts=[], notes=[], paid=0, fails=0, discount=0, coupon="", old_warn=False)
     p = PRODUCTS[pid]
+    saved_name, saved_phone = get_saved_profile(u.id)
+    rows = []
+    if saved_name and saved_phone:
+        rows.append([Btn(f"⚡ متابعة كـ {clip(saved_name, 18)} ({saved_phone})", callback_data="use_prof")])
+    rows.append([Btn("❌ الغاء الطلب", callback_data="abort")])
     await show(update, f"{p['emoji']} <b>{e(p['name'])}</b> — {money(p['price'])}\n{LINE}\n"
-                       f"👤 <b>الخطوة 1/5</b>\nاكتب اسمك الكامل:", abort_kb())
+                       f"👤 <b>الخطوة 1/5</b>\nاكتب اسمك الكامل"
+                       + (" (او اختر بياناتك المحفوظة):" if saved_name else ":"), Kb(rows))
 
 
 def check_coupon(code, uid):
@@ -1428,7 +1537,7 @@ async def payment_screen(update, context):
     ud["wallet"] = wallet
     ud["need"] = max(0, ud["price"] - wallet)
     can_wallet = bal > 0 and not ud.get("paid")
-    rows = []
+    rows = [[copy_acct_btn()]]
     if ud["need"] == 0:
         ud["state"] = "confirm"
         text = "💼 <b>رصيدك يغطي كامل المبلغ</b>\n\n" + summary_text(ud)
@@ -1523,6 +1632,8 @@ async def handle_receipt(update, context):
     ud["rcpts"].append(dict(fid=ph.file_id, uid=ph.file_unique_id, trx=info["trx"], amount=info["amount"]))
     ud["paid"] = ud.get("paid", 0) + info["amount"]
     ud["recip"] = info["rname"]
+    if info.get("old_warn"):
+        ud["old_warn"] = True
     ud["notes"].append(f"{info['amount']:,} | {info['trx'] or '—'} | {info['date'] or '—'}")
     need, paid = ud["need"], ud["paid"]
 
@@ -1577,14 +1688,16 @@ async def confirm_order(update, context):
                 return
         cur = c.execute(
             "INSERT INTO orders(user_id,username,fullname,phone,service,price,details,receipt_name,trx_id,photo_id,"
-            "photo_uid,status,created,paid,discount,wallet_used,excess,excess_mode,coupon,verified,ocr_note) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "photo_uid,status,created,paid,discount,wallet_used,excess,excess_mode,coupon,verified,ocr_note,old_date_warn) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (u.id, u.username or "", ud["fullname"], ud.get("phone", ""), p["id"], ud["price"], ud["details"],
              ud.get("recip", ""), ", ".join(r["trx"] for r in rc if r["trx"]), first.get("fid"), first.get("uid"),
              "pending", now(), paid, ud.get("discount", 0), wallet, excess, mode, ud.get("coupon", ""), verified,
-             " ; ".join(ud.get("notes", []))))
+             " ; ".join(ud.get("notes", [])), 1 if ud.get("old_warn") else 0))
         oid = cur.lastrowid
         c.execute("UPDATE receipts SET order_id=? WHERE user_id=? AND order_id IS NULL", (oid, u.id))
+        c.execute("UPDATE users SET saved_name=?, saved_phone=? WHERE user_id=?",
+                  (ud["fullname"], ud.get("phone", ""), u.id))
         if wallet:
             wallet_add(c, u.id, -wallet, f"دفع ORD-{oid}")
         if excess and mode == "wallet":
@@ -1784,8 +1897,23 @@ async def user_cb(update, context, d):
     elif d.startswith("buy:"):
         if d[4:] in PRODUCTS:
             await start_order(update, context, d[4:])
+    elif d == "use_prof":
+        if ud.get("state") == "name" and "pid" in ud:
+            sname, sphone = get_saved_profile(u.id)
+            if sname and sphone:
+                ud["fullname"] = sname
+                ud["phone"] = sphone
+                ud["state"] = "details"
+                p = PRODUCTS[ud["pid"]]
+                await safe_edit(
+                    q,
+                    f"👤 <b>{e(sname)}</b> • 📱 <code>{e(sphone)}</code>\n{LINE}\n"
+                    f"📝 <b>الخطوة 3/5</b>\n{e(p['q'])}",
+                    abort_kb(),
+                )
     elif d == "pay":
-        await safe_edit(q, pay_text(0) + "بعد التحويل ارسل لقطة الاشعار داخل الطلب ليتم التحقق تلقائيا.", back_home_kb())
+        await safe_edit(q, pay_text(0) + "بعد التحويل ارسل لقطة الاشعار داخل الطلب ليتم التحقق تلقائيا.",
+                        Kb([[copy_acct_btn()], [home_btn()]]))
     elif d == "help":
         await safe_edit(q, HELP_TEXT, back_home_kb())
     elif d == "wallet":
@@ -1822,6 +1950,8 @@ async def user_cb(update, context, d):
         rows = []
         if o["status"] == "pending":
             rows.append([Btn("🚫 الغاء الطلب", callback_data=f"ucancel:{o['id']}")])
+        if o["service"] in PRODUCTS and o["status"] in ("done", "rejected", "cancelled"):
+            rows.append([Btn("🔄 اطلب نفس الخدمة مجددا", callback_data=f"buy:{o['service']}")])
         rows.append([Btn("🔙 طلباتي", callback_data="my"), home_btn()])
         await safe_edit(q, user_card(o), Kb(rows))
     elif d.startswith("ucancel:"):
@@ -2067,13 +2197,23 @@ async def admin_order_action(update, context, parts):
         if s != "approved":
             await safe_edit(q, f"⚠️ لازم تقبل الطلب اولا.\n\n{order_card(o)}", admin_kb(o))
             return
-        ud["astate"], ud["aarg"] = "deliver", oid
+        ud["astate"], ud["aarg"], ud["dl_count"] = "deliver", oid, 0
         await bot.send_message(
             me,
-            f"📤 ارسل الان الملف (او رسالة) لتسليمه للزبون في <b>ORD-{oid}</b>.\n"
-            f"سيتم ارساله وتحويل الطلب الى «منفذ» تلقائيا.",
+            f"📤 <b>تسليم ملفات الطلب ORD-{oid}</b>\n"
+            f"ارسل الان الملفات او الرسائل للزبون (تقدر ترسل أكثر من ملف).\n"
+            f"ولما تخلص اضغط زر <b>انهاء التسليم</b>:",
+            reply_markup=Kb([[Btn("✅ انهاء التسليم وإغلاق الطلب", callback_data=f"a:dldone:{oid}")],
+                             [Btn("❌ إلغاء الوضع", callback_data="adm")]]),
             parse_mode=ParseMode.HTML,
         )
+    elif act == "dldone":
+        ud.pop("astate", None)
+        ud.pop("aarg", None)
+        if s == "approved":
+            await complete_order(bot, oid)
+        await safe_edit(q, f"✅ تم انهاء التسليم وتحويل <b>ORD-{oid}</b> الى «منفذ».",
+                        Kb([[Btn("🛠 لوحة الادمن", callback_data="adm")]]))
     elif act == "done":
         if s != "approved":
             await safe_edit(q, f"⚠️ لازم يكون الطلب مقبولا اولا.\n\n{order_card(o)}", admin_kb(o))
@@ -2202,21 +2342,30 @@ async def do_sale_reject(context, s, reason, q=None):
     return True
 
 
-async def deliver(update, context, oid):
-    msg, bot = update.message, context.bot
+async def deliver_item(update, context, oid):
+    """ارسال عنصر واحد (ملف/صورة/نص) ضمن جلسة تسليم متعدد."""
+    msg, bot, ud = update.message, context.bot, context.user_data
     back = Kb([[Btn("🛠 لوحة الادمن", callback_data="adm")]])
     o = get_order(oid)
     if not o or o["status"] != "approved":
+        ud.pop("astate", None)
+        ud.pop("aarg", None)
         await msg.reply_text("⚠️ الطلب غير موجود او ليس في حالة «مقبول».", reply_markup=back, parse_mode=ParseMode.HTML)
         return
-    await notify(bot, o["user_id"], f"📦 <b>تسليم طلبك ORD-{oid}</b> ⬇️")
+    if ud.get("dl_count", 0) == 0:
+        await notify(bot, o["user_id"], f"📦 <b>تسليم طلبك ORD-{oid}</b> ⬇️")
     try:
         await bot.copy_message(o["user_id"], msg.chat_id, msg.message_id)
     except TelegramError as ex:
         await msg.reply_text(f"⚠️ تعذر ارسال الملف للزبون: {e(ex)}", reply_markup=back, parse_mode=ParseMode.HTML)
         return
-    await complete_order(bot, oid)
-    await msg.reply_text(f"✅ تم تسليم ORD-{oid} وتحويله الى «منفذ».", reply_markup=back, parse_mode=ParseMode.HTML)
+    ud["dl_count"] = ud.get("dl_count", 0) + 1
+    await msg.reply_text(
+        f"✅ تم ارسال العنصر رقم <b>{ud['dl_count']}</b> للزبون في ORD-{oid}.\n"
+        f"ارسل ملفات اضافية او اضغط انهاء التسليم:",
+        reply_markup=Kb([[Btn("✅ انهاء التسليم وإغلاق الطلب", callback_data=f"a:dldone:{oid}")]]),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ════════════════════════ الرسائل ════════════════════════
@@ -2249,8 +2398,6 @@ async def admin_text(update, context, txt):
             return True
         set_setting("sale_price", m.group())
         await msg.reply_text(f"✅ سعر شراء الحساب الان: {money(int(m.group()))}", reply_markup=back, parse_mode=ParseMode.HTML)
-    elif s == "deliver":
-        await deliver(update, context, arg)
     elif s == "restore":
         await msg.reply_text("⚠️ ارسل ملف النسخة (.db) وليس نصا.", reply_markup=back, parse_mode=ParseMode.HTML)
     elif s == "broadcast":
@@ -2383,8 +2530,10 @@ async def user_text(update, context, txt):
             return True
         ud["phone"] = ph
         ud["state"] = "details"
+        p = PRODUCTS.get(ud.get("pid", ""))
+        q_txt = p["q"] if p else "اكتب تفاصيل الطلب (رابط الحساب / الايدي / اي ملاحظة):"
         await msg.reply_text(
-            "📝 <b>الخطوة 3/5</b>\nاكتب تفاصيل الطلب (رابط الحساب / الايدي / اي ملاحظة):",
+            f"📝 <b>الخطوة 3/5</b>\n{e(q_txt)}",
             reply_markup=abort_kb(), parse_mode=ParseMode.HTML,
         )
         return True
@@ -2509,15 +2658,23 @@ async def on_message(update, context):
         return
     u = update.effective_user
     ud = context.user_data
+    txt = (msg.text or "").strip()
+
+    # وضع التسليم المتعدد للادمن يقبل اي نوع رسالة (ملف، صورة، نص، صوت...)
+    if is_admin(u.id) and ud.get("astate") == "deliver" and txt not in ADMIN_BTNS:
+        await deliver_item(update, context, ud.get("aarg"))
+        return
 
     if msg.document:
         fname = (msg.document.file_name or "").lower()
+        cap = (msg.caption or "").strip().lower()
         if fname.endswith((".db", ".sqlite", ".sqlite3")):
-            if is_admin(u.id) and ud.get("astate") == "restore":
+            if is_admin(u.id) and (ud.get("astate") == "restore" or cap.startswith("/restore")):
+                ud.pop("astate", None)
                 await restore_db(update, context, msg.document)
                 return
             await msg.reply_text(
-                "⚠️ ارسل ملف النسخة من داخل لوحة الادمن > استرداد.",
+                "⚠️ ارسل ملف النسخة من داخل لوحة الادمن > استرداد او مع كابشن /restore.",
                 reply_markup=back_home_kb(), parse_mode=ParseMode.HTML,
             )
             return
@@ -2532,8 +2689,8 @@ async def on_message(update, context):
         await msg.reply_text("📸 الصورة وصلت، لكن ما في طلب شغال حالياً.", reply_markup=main_kb(u.id), parse_mode=ParseMode.HTML)
         return
 
-    txt = (msg.text or "").strip()
     if is_admin(u.id) and txt in ADMIN_BTNS:
+        ud.pop("astate", None)
         act = ADMIN_BTNS[txt]
         if act == "panel":
             await cmd_admin(update, context)
@@ -2595,6 +2752,15 @@ async def post_init(app):
         await setup_admin_commands(app.bot, aid)
     if app.job_queue:
         app.job_queue.run_repeating(backup_job, interval=3600, first=600)
+        app.job_queue.run_repeating(remind_job, interval=600, first=120)
+
+
+async def post_shutdown(app):
+    with db() as c:
+        n = (c.execute("SELECT COUNT(*) FROM orders").fetchone()[0] + c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+             + c.execute("SELECT COUNT(*) FROM sales").fetchone()[0])
+    if n:
+        await send_backup(app.bot, "(قبل إيقاف السيرفر)", force=True)
 
 
 def main():
@@ -2604,7 +2770,16 @@ def main():
     load_admins()
     start_health_server()
     defaults = Defaults(parse_mode=ParseMode.HTML)
-    app = ApplicationBuilder().token(TOKEN).defaults(defaults).post_init(post_init).build()
+    persistence = PicklePersistence(filepath=PERSIST_PATH)
+    app = (
+        ApplicationBuilder()
+        .token(TOKEN)
+        .defaults(defaults)
+        .persistence(persistence)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
 
     app.add_handler(TypeHandler(Update, guard), group=-1)
     app.add_handler(CommandHandler("start", cmd_start))
@@ -2629,8 +2804,8 @@ def main():
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
     app.add_error_handler(error_handler)
 
-    log.info("KHIDMA bot running ..")
-    app.run_polling(drop_pending_updates=True)
+    log.info("KHIDMA bot V8 running ..")
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
