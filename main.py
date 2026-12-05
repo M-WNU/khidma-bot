@@ -1,12 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-KHIDMA | خدمة  —  V8.2 (النسخة النهائية المعدّلة)
-أهم المزايا في V8.2:
-1. كود خصم ترحيبي عشوائي 10% لمرة واحدة يختلف من شخص لآخر عند أول طلب، مع زر نسخ فوري (CopyTextButton)
-2. رجوع استخدام الرصيد وتأكيد استخدام الرصيد بوضوح في شاشة الدفع (مع إمكانية تعديل/تأكيد استعمال الرصيد)
-3. جائزة 2,000 جنيه لكل إحالة ناجحة (عند إتمام المدعو أول طلب أو بيع حساب)، وكل 3 إحالات ناجحة يولّد له البوت كود خصم 10% تلقائياً مع زر نسخ
-4. قسم/زر خاص يعرض للزبائن أكواد الخصم المتاحة والخاصة بهم مع زر نسخ لكل كود مباشرة
-5. إخفاء لوحة الأدمن تلقائياً بعد الاختيار، إرجاع الرصيد تلقائياً عند الإلغاء/الرفض، وقفل لكل مستخدم ومعاملات SQLite آمنة
+KHIDMA | خدمة  —  V8.3 (النسخة الكاملة المعالجة والمُحسّنة)
+أهم المعالجات والمزايا في V8.3:
+1. معالجة وضوح الرصيد والخصم والباقي في شاشة الدفع:
+   - عرض واضح ومباشر لـ:
+     • رصيدك الكلي المتاح في المحفظة
+     • المبلغ المطلوب من رصيدك لهذا الطلب تحديداً (المبلغ الفعلي للطلب بعد الخصم أو أقصى رصيد متاح له)
+     • رصيدك المتبقي بعد الطلب
+     • المبلغ المتبقي للتحويل بعد الخصم والرصيد
+   - شاشة تأكيد صريحة قبل اعتماد استعمال الرصيد + إمكانية إلغاء استعمال الرصيد والعودة للتحويل البنكي في أي لحظة.
+2. كود خصم ترحيبي عشوائي 10% لمرة واحدة (لكل زبون كود مختلف) + زر نسخ فوري (CopyTextButton) + قسم «🎟 أكواد الخصم» لعرض الأكواد الخاصة والعامة ونسخها مباشرة.
+3. جائزة 2,000 جنيه لكل إحالة ناجحة (عند إتمام المدعو أول طلب أو بيع حساب)، وكل 3 إحالات ناجحة يولّد له البوت كود خصم 10% تلقائياً مع زر نسخ.
+4. إخفاء لوحة الأدمن التفاعلية (ReplyKeyboardMarkup) تلقائياً بعد الضغط على أي زر، وإرجاع الرصيد تلقائياً عند الإلغاء أو الرفض، وقفل لكل مستخدم ومعاملات SQLite آمنة.
+5. استقرار التشغيل على Render / Polling:
+   - معالجة أخطاء Conflict والاتصال المؤقتة بهدوء دون إسقاط العملية أو خادم الفحص الصحي (Health Server).
+   - حماية قراءة الإشعارات OCR من الحالات الملتبسة وتوحيد حسابات الخصم والرصيد والباقي.
 
 تشغيل:
     pip install -r requirements.txt
@@ -836,7 +844,7 @@ ADMIN_BTNS = {
 
 
 def admin_reply_kb():
-    """لوحة مؤقتة تُغلق تلقائياً بعد اختيار زر (بدون إبقائها 24 ساعة)."""
+    """لوحة مؤقتة تُغلق تلقائياً بعد اختيار زر."""
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton("⏳ المعلقة"), KeyboardButton("💰 طلبات البيع")],
@@ -1206,8 +1214,8 @@ async def wallet_page(update, context):
     uid = update.effective_user.id
     with db() as c:
         logs = c.execute("SELECT * FROM wallet_log WHERE user_id=? ORDER BY id DESC LIMIT 5", (uid,)).fetchall()
-    t = f"💼 <b>محفظتك</b>\n{LINE}\n💰 الرصيد: <b>{money(get_balance(uid))}</b>\n\n"
-    t += "يُستخدم كخيار مؤكد عند الدفع في اي طلب.\n"
+    t = f"💼 <b>محفظتك</b>\n{LINE}\n💰 الرصيد الكلي المتاح: <b>{money(get_balance(uid))}</b>\n\n"
+    t += "يُستخدم كخيار مؤكد عند الدفع في اي طلب بعد تأكيد الاستعمال.\n"
     if logs:
         t += f"{LINE}\n🧾 <b>اخر الحركات</b>\n"
         t += "\n".join(f"{'➕' if r['amount'] > 0 else '➖'} {money(abs(r['amount']))} • {e(clip(r['note'], 40))}" for r in logs)
@@ -1692,24 +1700,27 @@ async def payment_screen(update, context):
     ud = context.user_data
     uid = update.effective_user.id
     p = PRODUCTS[ud["pid"]]
-    ud["price"] = max(0, p["price"] - ud.get("discount", 0))
+    order_net_price = max(0, p["price"] - ud.get("discount", 0))
+    ud["price"] = order_net_price
     bal = get_balance(uid)
-    wallet = min(ud.get("wallet", 0), bal, ud["price"])
+    wallet = min(ud.get("wallet", 0), bal, order_net_price)
     ud["wallet"] = wallet
-    ud["need"] = max(0, ud["price"] - wallet)
+    ud["need"] = max(0, order_net_price - wallet)
     can_wallet = bal > 0 and not ud.get("paid")
+    required_for_this_order = min(bal, order_net_price)
+    remaining_after_order = max(0, bal - required_for_this_order)
 
     # شاشة تأكيد استعمال الرصيد عند طلب الزبون
     if ud.get("state") == "wal_confirm":
-        preview_wal = min(bal, ud["price"])
-        preview_due = max(0, ud["price"] - preview_wal)
-        ud["pending_wallet"] = preview_wal
+        ud["pending_wallet"] = required_for_this_order
         txt = (
             f"💼 <b>تأكيد استعمال رصيد المحفظة</b>\n{LINE}\n"
             f"🛍 الخدمة: <b>{e(p['name'])}</b>\n"
-            f"💰 السعر بعد الخصم: <b>{money(ud['price'])}</b>\n"
-            f"💼 المبلغ الذي سيُخصم من رصيدك: <b>{money(preview_wal)}</b>\n"
-            f"💵 المبلغ المتبقي للدفع: <b>{money(preview_due)}</b>\n{LINE}\n"
+            f"💰 سعر الطلب بعد الخصم: <b>{money(order_net_price)}</b>\n"
+            f"💼 رصيدك الكلي المتاح: <b>{money(bal)}</b>\n"
+            f"📌 قيمة الطلب المطلوبة من رصيدك: <b>{money(required_for_this_order)}</b>\n"
+            f"📉 رصيدك المتبقي بعد الطلب: <b>{money(remaining_after_order)}</b>\n"
+            f"💳 المبلغ المتبقي للتحويل: <b>{money(max(0, order_net_price - required_for_this_order))}</b>\n{LINE}\n"
             f"هل تؤكد استعمال رصيدك لهذا الطلب؟"
         )
         kb = Kb([
@@ -1729,7 +1740,7 @@ async def payment_screen(update, context):
             rows.append([Btn("🎟 عندي كود خصم", callback_data="pay_cpn")])
         if can_wallet:
             if not wallet:
-                rows.append([Btn(f"💼 استخدم رصيدي ({bal:,} ج)", callback_data="wal:ask")])
+                rows.append([Btn(f"💼 استخدم رصيدي ({required_for_this_order:,} ج من {bal:,} ج)", callback_data="wal:ask")])
             else:
                 rows.append([Btn("↩️ إلغاء استعمال الرصيد", callback_data="wal:off")])
         rows.append([Btn("❌ الغاء", callback_data="abort")])
@@ -1740,8 +1751,13 @@ async def payment_screen(update, context):
     text = f"💳 <b>الخطوة 5/5 — الدفع</b>\n\n💰 سعر الخدمة: {money(p['price'])}\n"
     if ud.get("discount"):
         text += f"🎟 خصم ({e(ud.get('coupon'))}): -{money(ud['discount'])}\n"
+    if bal > 0:
+        text += (
+            f"💼 رصيدك الكلي: <b>{money(bal)}</b> • المطلوب لهذا الطلب: <b>{money(required_for_this_order)}</b> "
+            f"• المتبقي بعده: <b>{money(remaining_after_order)}</b>\n"
+        )
     if wallet:
-        text += f"💼 المؤكد من رصيدك: -{money(wallet)}\n"
+        text += f"✅ المؤكد خصمه من رصيدك الآن: -{money(wallet)}\n"
     text += pay_text(ud["need"])
     text += "📸 حول المبلغ المتبقي ثم ارسل <b>لقطة شاشة الاشعار</b> هنا، وسيقراها البوت ويتحقق منها تلقائيا 🤖"
 
@@ -1749,7 +1765,7 @@ async def payment_screen(update, context):
     if not ud.get("coupon") and not ud.get("paid"):
         rows.append([Btn("🎟 عندي كود خصم", callback_data="pay_cpn")])
     if can_wallet and not wallet:
-        rows.append([Btn(f"💼 استخدم رصيدي ({bal:,} ج)", callback_data="wal:ask")])
+        rows.append([Btn(f"💼 استخدم رصيدي ({required_for_this_order:,} ج من {bal:,} ج)", callback_data="wal:ask")])
     if wallet and can_wallet:
         rows.append([Btn("↩️ إلغاء استعمال الرصيد", callback_data="wal:off")])
     rows.append([Btn("❌ الغاء الطلب", callback_data="abort")])
@@ -3088,7 +3104,7 @@ def main():
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
     app.add_error_handler(error_handler)
 
-    log.info("KHIDMA bot V8.2 running ..")
+    log.info("KHIDMA bot V8.3 running ..")
     app.run_polling(drop_pending_updates=False)
 
 
