@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-KHIDMA | خدمة  —  V8.3 (النسخة الكاملة المعالجة والمُحسّنة)
-أهم المعالجات والمزايا في V8.3:
+KHIDMA | خدمة  —  V8.4 (النسخة الكاملة المعالجة والمُحسّنة)
+أهم المعالجات والمزايا في V8.4:
 1. معالجة وضوح الرصيد والخصم والباقي في شاشة الدفع:
    - عرض واضح ومباشر لـ:
      • رصيدك الكلي المتاح في المحفظة
@@ -1708,24 +1708,26 @@ async def payment_screen(update, context):
     ud["need"] = max(0, order_net_price - wallet)
     can_wallet = bal > 0 and not ud.get("paid")
     required_for_this_order = min(bal, order_net_price)
-    remaining_after_order = max(0, bal - required_for_this_order)
+    active_wallet = wallet if wallet > 0 else required_for_this_order
+    remaining_after_order = max(0, bal - active_wallet)
+    rem_transfer_with_wallet = max(0, order_net_price - active_wallet)
 
-    # شاشة تأكيد استعمال الرصيد عند طلب الزبون
+    # شاشة تأكيد الدفع بالرصيد مع إمكانية إلغاء الإرسال بالرصيد والعودة للتحويل البنكي
     if ud.get("state") == "wal_confirm":
         ud["pending_wallet"] = required_for_this_order
         txt = (
-            f"💼 <b>تأكيد استعمال رصيد المحفظة</b>\n{LINE}\n"
+            f"💼 <b>تأكيد الدفع بالرصيد</b>\n{LINE}\n"
             f"🛍 الخدمة: <b>{e(p['name'])}</b>\n"
             f"💰 سعر الطلب بعد الخصم: <b>{money(order_net_price)}</b>\n"
             f"💼 رصيدك الكلي المتاح: <b>{money(bal)}</b>\n"
-            f"📌 قيمة الطلب المطلوبة من رصيدك: <b>{money(required_for_this_order)}</b>\n"
+            f"📌 المبلغ المطلوب من رصيدك لهذا الطلب: <b>{money(required_for_this_order)}</b>\n"
             f"📉 رصيدك المتبقي بعد الطلب: <b>{money(remaining_after_order)}</b>\n"
-            f"💳 المبلغ المتبقي للتحويل: <b>{money(max(0, order_net_price - required_for_this_order))}</b>\n{LINE}\n"
-            f"هل تؤكد استعمال رصيدك لهذا الطلب؟"
+            f"💳 المبلغ المتبقي للتحويل (بنكك): <b>{money(rem_transfer_with_wallet)}</b>\n{LINE}\n"
+            f"هل أنت متأكد من إتمام الدفع بالرصيد؟"
         )
         kb = Kb([
-            [Btn("✅ تأكيد استعمال الرصيد", callback_data="wal:ok"),
-             Btn("↩️ إلغاء استعمال الرصيد", callback_data="wal:off")],
+            [Btn("✅ تأكيد الدفع بالرصيد", callback_data="wal:ok")],
+            [Btn("↩️ إلغاء الإرسال بالرصيد", callback_data="wal:cancel")],
             [Btn("❌ الغاء الطلب", callback_data="abort")],
         ])
         await show(update, txt, kb)
@@ -1740,9 +1742,9 @@ async def payment_screen(update, context):
             rows.append([Btn("🎟 عندي كود خصم", callback_data="pay_cpn")])
         if can_wallet:
             if not wallet:
-                rows.append([Btn(f"💼 استخدم رصيدي ({required_for_this_order:,} ج من {bal:,} ج)", callback_data="wal:ask")])
+                rows.append([Btn(f"💳 الدفع بالرصيد ({required_for_this_order:,} ج)", callback_data="wal:ask")])
             else:
-                rows.append([Btn("↩️ إلغاء استعمال الرصيد", callback_data="wal:off")])
+                rows.append([Btn("↩️ إلغاء الإرسال بالرصيد", callback_data="wal:off")])
         rows.append([Btn("❌ الغاء", callback_data="abort")])
         await show(update, text, Kb(rows))
         return
@@ -1753,21 +1755,21 @@ async def payment_screen(update, context):
         text += f"🎟 خصم ({e(ud.get('coupon'))}): -{money(ud['discount'])}\n"
     if bal > 0:
         text += (
-            f"💼 رصيدك الكلي: <b>{money(bal)}</b> • المطلوب لهذا الطلب: <b>{money(required_for_this_order)}</b> "
+            f"💼 رصيدك الكلي: <b>{money(bal)}</b> • المطلوب من رصيدك لهذا الطلب: <b>{money(required_for_this_order)}</b> "
             f"• المتبقي بعده: <b>{money(remaining_after_order)}</b>\n"
         )
     if wallet:
         text += f"✅ المؤكد خصمه من رصيدك الآن: -{money(wallet)}\n"
     text += pay_text(ud["need"])
-    text += "📸 حول المبلغ المتبقي ثم ارسل <b>لقطة شاشة الاشعار</b> هنا، وسيقراها البوت ويتحقق منها تلقائيا 🤖"
+    text += "📸 حول المبلغ المتبقي ثم ارسل <b>لقطة شاشة الاشعار</b> هنا، أو اختر <b>الدفع بالرصيد</b> بالأسفل 👇"
 
+    if can_wallet and not wallet:
+        rows.append([Btn(f"💳 الدفع بالرصيد ({required_for_this_order:,} ج)", callback_data="wal:ask")])
+    if wallet and can_wallet:
+        rows.append([Btn("↩️ إلغاء الإرسال بالرصيد", callback_data="wal:off")])
     rows.append([copy_acct_btn()])
     if not ud.get("coupon") and not ud.get("paid"):
         rows.append([Btn("🎟 عندي كود خصم", callback_data="pay_cpn")])
-    if can_wallet and not wallet:
-        rows.append([Btn(f"💼 استخدم رصيدي ({required_for_this_order:,} ج من {bal:,} ج)", callback_data="wal:ask")])
-    if wallet and can_wallet:
-        rows.append([Btn("↩️ إلغاء استعمال الرصيد", callback_data="wal:off")])
     rows.append([Btn("❌ الغاء الطلب", callback_data="abort")])
     await show(update, text, Kb(rows))
 
@@ -2218,11 +2220,18 @@ async def user_cb(update, context, d):
                 ud["wallet"] = min(bal, price_after_disc)
                 ud["state"] = "photo"
                 await payment_screen(update, context)
+        elif d == "wal:cancel":
+            if ud.get("state") == "wal_confirm" and not ud.get("paid"):
+                ud["pending_wallet"] = 0
+                ud["state"] = "photo"
+                await q.answer("تم إلغاء الإرسال بالرصيد", show_alert=False)
+                await payment_screen(update, context)
         elif d == "wal:off":
             if ud.get("state") in ("photo", "confirm", "wal_confirm") and not ud.get("paid"):
                 ud["wallet"] = 0
                 ud["pending_wallet"] = 0
                 ud["state"] = "photo"
+                await q.answer("تم إلغاء استعمال الرصيد", show_alert=False)
                 await payment_screen(update, context)
         elif d in ("ov:wallet", "ov:refund"):
             if ud.get("state") == "excess":
@@ -2901,7 +2910,7 @@ async def user_text(update, context, txt):
         return True
     if state == "wal_confirm":
         await msg.reply_text(
-            "⚠️ يرجى الضغط على <b>تأكيد استعمال الرصيد</b> أو <b>إلغاء استعمال الرصيد</b> أولاً.",
+            "⚠️ يرجى الضغط على <b>تأكيد الدفع بالرصيد</b> أو <b>إلغاء الإرسال بالرصيد</b> أولاً.",
             parse_mode=ParseMode.HTML,
         )
         return True
@@ -3104,8 +3113,13 @@ def main():
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
     app.add_error_handler(error_handler)
 
-    log.info("KHIDMA bot V8.3 running ..")
-    app.run_polling(drop_pending_updates=False)
+    log.info("KHIDMA bot V8.4 running ..")
+    app.run_polling(
+        drop_pending_updates=False,
+        allowed_updates=Update.ALL_TYPES,
+        poll_interval=1.5,
+        timeout=20,
+    )
 
 
 if __name__ == "__main__":
